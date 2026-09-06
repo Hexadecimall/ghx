@@ -5,6 +5,24 @@ use serde_json::Value;
 const API_BASE: &str = "https://api.github.com";
 const USER_AGENT: &str = concat!("ghx/", env!("CARGO_PKG_VERSION"));
 
+/// The address a path names.
+///
+/// Joined rather than concatenated. Every call inside ghx writes the leading
+/// slash, so gluing the two together worked and went unnoticed; `ghx api`
+/// hands on whatever was typed, and `repos/owner/name` became
+/// `api.github.comrepos/owner/name` - a hostname that does not resolve, which
+/// is reported as a DNS failure rather than as a bad path, and reads like the
+/// network is down.
+///
+/// A full URL is passed through, since a paginated response says where the
+/// next page is in full.
+fn url_for(path: &str) -> String {
+    if path.starts_with("http") {
+        return path.to_string();
+    }
+    format!("{API_BASE}/{}", path.trim_start_matches('/'))
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::blocking::Client,
@@ -44,11 +62,7 @@ impl Client {
         path: &str,
         accept: &str,
     ) -> reqwest::blocking::RequestBuilder {
-        let url = if path.starts_with("http") {
-            path.to_string()
-        } else {
-            format!("{API_BASE}{path}")
-        };
+        let url = url_for(path);
         let mut req = self
             .http
             .request(method, url)
@@ -261,5 +275,44 @@ impl Client {
         }
         serde_json::from_str(&text)
             .with_context(|| format!("parsing GitHub API response: {text}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_for;
+
+    #[test]
+    fn a_path_reaches_the_api_with_or_without_its_slash() {
+        // What every call inside ghx writes.
+        assert_eq!(
+            url_for("/repos/owner/name"),
+            "https://api.github.com/repos/owner/name"
+        );
+        // What a person types after `ghx api`, which used to make a hostname.
+        assert_eq!(
+            url_for("repos/owner/name"),
+            "https://api.github.com/repos/owner/name"
+        );
+        // A query is part of the path and is left alone.
+        assert_eq!(
+            url_for("repos/owner/name/commits?per_page=5"),
+            "https://api.github.com/repos/owner/name/commits?per_page=5"
+        );
+        // More than one slash is still one path.
+        assert_eq!(url_for("//repos/owner"), "https://api.github.com/repos/owner");
+    }
+
+    #[test]
+    fn a_full_address_is_passed_through() {
+        // Pagination answers with the next page in full, and that must not be
+        // hung off the API root a second time.
+        for full in [
+            "https://api.github.com/repositories/1/issues?page=2",
+            "https://uploads.github.com/repos/owner/name/releases/1/assets",
+            "http://localhost:8080/repos/owner/name",
+        ] {
+            assert_eq!(url_for(full), full);
+        }
     }
 }
