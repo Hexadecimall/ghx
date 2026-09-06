@@ -182,6 +182,13 @@ pub fn run(client: &Client, channel: &str, yes: bool) -> Result<()> {
     // cleanup of the old one — some platforms won't allow deleting a file
     // that's still mapped by a running process, which is fine; it's an
     // orphaned few-MB file, not a correctness issue.
+    // The keychain grants access to a binary, not to a name. Replacing the
+    // binary makes the entry unreadable by what is now called ghx, which shows
+    // up a day or a release later as having been logged out for no reason. So
+    // the token is read here, while this binary can still read it, and handed
+    // to the new one to store under its own identity.
+    let carried = Config::resolve_token().ok().flatten();
+
     let _ = std::fs::remove_file(&backup);
     std::fs::rename(&current_exe, &backup).context("moving the current binary aside")?;
     std::fs::rename(&staged, &current_exe).context("installing the new binary")?;
@@ -189,6 +196,28 @@ pub fn run(client: &Client, channel: &str, yes: bool) -> Result<()> {
 
     if let Err(e) = Config::set_installed_tag(&tag) {
         eprintln!("warning: could not record the installed version: {e}");
+    }
+
+    if let Some(token) = carried {
+        // Through the environment rather than an argument, so it is not in the
+        // process list for anybody else on the machine to read.
+        let handed = std::process::Command::new(&current_exe)
+            .arg("auth")
+            .arg("login")
+            .arg("--with-token")
+            .env("GHX_TOKEN", &token)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match handed {
+            Ok(status) if status.success() => {}
+            _ => eprintln!(
+                "warning: the new binary could not claim the saved login. \n\
+                 Run `ghx auth login` once, or set GHX_NO_KEYCHAIN=1 to keep the \n\
+                 token in the config file instead."
+            ),
+        }
     }
 
     println!("Updated to {tag}. The new version will be used next time you run ghx.");

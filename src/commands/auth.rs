@@ -46,6 +46,15 @@ fn token() -> Result<()> {
 }
 
 fn login_with_token() -> Result<()> {
+    // A token in the environment is taken as given, so this works with no
+    // terminal: a script can log in, and ghx itself uses it to hand the saved
+    // login to a newly installed binary after an update.
+    if let Ok(token) = std::env::var("GHX_TOKEN") {
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            return save_and_verify(token);
+        }
+    }
     eprint!("Paste your GitHub personal access token: ");
     io::stderr().flush().ok();
     let mut token = String::new();
