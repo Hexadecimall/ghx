@@ -17,6 +17,33 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# Rust records the file every panic could come from, and those files live under
+# the home directory of whoever built this. A binary that names the machine
+# that built it says more about its author than about itself, so the two roots
+# it would name are rewritten to neutral ones. The unit character is the
+# separator cargo reads CARGO_ENCODED_RUSTFLAGS with, so a directory holding a
+# space still works.
+remap() {
+    local sep
+    sep=$(printf '\037')
+    local flags=""
+    for root in "${CARGO_HOME:-$HOME/.cargo}" "$HOME" "$PWD"; do
+        [ -n "$root" ] || continue
+        case "$root" in
+            "${CARGO_HOME:-$HOME/.cargo}") as=/cargo ;;
+            "$PWD") as=/ghx ;;
+            *) as=/home ;;
+        esac
+        if [ -z "$flags" ]; then
+            flags="--remap-path-prefix=$root=$as"
+        else
+            flags="$flags$sep--remap-path-prefix=$root=$as"
+        fi
+    done
+    printf '%s' "$flags"
+}
+export CARGO_ENCODED_RUSTFLAGS="$(remap)"
+
 echo "==> cargo build --release"
 cargo build --release
 
