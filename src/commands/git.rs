@@ -110,20 +110,25 @@ pub fn remote(cmd: RemoteCommand) -> Result<()> {
 }
 
 pub fn status() -> Result<()> {
-    let entries = git::status()?;
+    let entries = git::status_detailed()?;
     if entries.is_empty() {
         println!("{}", "working tree clean".green());
         return Ok(());
     }
-    for (code, path) in entries {
-        let tag = match code.as_str() {
-            "new" => code.green(),
-            "modified" => code.yellow(),
-            "deleted" => code.red(),
-            "conflict" => code.red().bold(),
-            _ => code.normal(),
+    for entry in entries {
+        let area = if entry.staged {
+            "staged".green().bold()
+        } else {
+            "unstaged".yellow().bold()
         };
-        println!("{tag:<10} {path}");
+        let change = match entry.code.as_str() {
+            "new" => entry.code.green(),
+            "modified" => entry.code.yellow(),
+            "deleted" => entry.code.red(),
+            "conflict" => entry.code.red().bold(),
+            _ => entry.code.normal(),
+        };
+        println!("{area:<10} {change:<10} {}", entry.path);
     }
     Ok(())
 }

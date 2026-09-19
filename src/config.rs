@@ -1,14 +1,16 @@
 use anyhow::{Context, Result};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 
-/// Non-secret settings. The auth token normally lives in the OS credential
-/// store (Windows Credential Manager / macOS Keychain / Linux Secret
-/// Service), keyed by username — `token_fallback` is only populated when
-/// that store isn't reachable (e.g. a headless Linux box with no D-Bus
-/// session), so login still works rather than hard-failing.
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+/// Non-secret settings. New versions keep the auth token out of this file;
+/// `token_fallback` remains only to read configurations written by older
+/// versions.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     pub username: Option<String>,
@@ -29,7 +31,7 @@ pub struct Config {
 
 const KEYRING_SERVICE: &str = "ghx";
 
-fn config_path() -> Result<PathBuf> {
+fn state_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     let dir = dirs::config_dir()
         .context("could not determine config directory")?
@@ -39,11 +41,77 @@ fn config_path() -> Result<PathBuf> {
         .context("could not determine home directory")?
         .join(".ghx");
 
-    Ok(dir.join("config.json"))
+    Ok(dir)
+}
+
+fn config_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("config.json"))
+}
+
+fn credential_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("credentials"))
 }
 
 fn keyring_entry(username: &str) -> Result<Entry> {
     Entry::new(KEYRING_SERVICE, username).context("opening OS credential store")
+}
+
+fn write_private_credential(path: &std::path::Path, token: &str) -> Result<()> {
+    let parent = path.parent().context("credential path has no parent")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating config dir {}", parent.display()))?;
+    let temporary = parent.join(format!(".credentials.{}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&temporary)
+        .with_context(|| format!("creating credential file {}", temporary.display()))?;
+    #[cfg(unix)]
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    fs::rename(&temporary, path)
+        .with_context(|| format!("installing credential file {}", path.display()))?;
+    Ok(())
+}
+
+fn read_private_credential(path: &std::path::Path) -> Result<Option<String>> {
+    let token = match fs::read_to_string(path) {
+        Ok(token) => token.trim().to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading credential file {}", path.display()))
+        }
+    };
+    Ok((!token.is_empty()).then_some(token))
+}
+
+fn remove_private_credential(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("removing credential file {}", path.display()))
+        }
+    }
+}
+
+fn environment_token() -> Option<String> {
+    ["GHX_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .find_map(|variable| {
+            std::env::var(variable)
+                .ok()
+                .filter(|token| !token.is_empty())
+        })
 }
 
 impl Config {
@@ -69,45 +137,30 @@ impl Config {
         Ok(())
     }
 
-    /// Save a successful login: the token goes into the OS credential
-    /// store when one is reachable, otherwise it's kept in the plaintext
-    /// config as a fallback (with a warning) so login still succeeds on
-    /// systems with no secret-service backend.
+    /// Save a successful login in a private owner-only file, then mirror it to
+    /// the OS credential store when available. Reads use the file first so an
+    /// inaccessible keychain cannot interrupt normal commands.
     ///
-    /// Set `GHX_NO_KEYCHAIN` to skip the OS credential store entirely and keep
-    /// the token in the config file. On macOS the keychain grants access per
-    /// code-identity, so every `ghx --update` (a new unsigned binary) makes it
-    /// re-prompt; opting out avoids that at the cost of a plaintext token.
+    /// Set `GHX_NO_KEYCHAIN` to skip the OS credential store entirely. The
+    /// token still goes only into the private credential file.
     pub fn store_login(username: &str, token: &str) -> Result<()> {
         let base = Config::load().unwrap_or_default();
-        if std::env::var_os("GHX_NO_KEYCHAIN").is_some() {
-            return Config {
-                username: Some(username.to_string()),
-                token_fallback: Some(token.to_string()),
-                ..base
-            }
-            .save();
+        write_private_credential(&credential_path()?, token)?;
+        Config {
+            username: Some(username.to_string()),
+            token_fallback: None,
+            ..base
         }
-        match keyring_entry(username)?.set_password(token) {
-            Ok(()) => Config {
-                username: Some(username.to_string()),
-                token_fallback: None,
-                ..base
-            }
-            .save(),
-            Err(e) => {
+        .save()?;
+        if std::env::var_os("GHX_NO_KEYCHAIN").is_none() {
+            if let Err(error) = keyring_entry(username)?.set_password(token) {
                 eprintln!(
-                    "warning: could not use the OS credential store ({e}); \
-                     storing the token in plaintext at the ghx config file instead"
+                    "warning: could not use the OS credential store ({error}); \
+                     login remains saved in the private ghx credential file"
                 );
-                Config {
-                    username: Some(username.to_string()),
-                    token_fallback: Some(token.to_string()),
-                    ..base
-                }
-                .save()
             }
         }
+        Ok(())
     }
 
     /// Records which release `--update` just installed, so the next run
@@ -125,62 +178,83 @@ impl Config {
     /// Forget the current login: removes the cached credential and clears
     /// the stored username.
     pub fn clear_login() -> Result<()> {
-        if let Some(username) = Self::load()?.username {
-            match keyring_entry(&username)?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(e) => return Err(e).context("removing token from the OS credential store"),
+        let mut config = Self::load()?;
+        if std::env::var_os("GHX_NO_KEYCHAIN").is_none() {
+            if let Some(username) = config.username.as_deref() {
+                match keyring_entry(username) {
+                    Ok(entry) => match entry.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => {}
+                        Err(error) => eprintln!(
+                            "warning: could not remove the OS credential store entry: {error}"
+                        ),
+                    },
+                    Err(error) => {
+                        eprintln!("warning: could not open the OS credential store: {error}")
+                    }
+                }
             }
         }
-        Config::default().save()
+        remove_private_credential(&credential_path()?)?;
+        config.username = None;
+        config.token_fallback = None;
+        config.save()
     }
 
-    /// Env vars and the plaintext config fallback only — no OS credential
-    /// store access. Confirmed via GHX_UPDATE_TRACE that the Keychain
+    /// Env vars and the private credential file only — no OS credential store
+    /// access. Confirmed via GHX_UPDATE_TRACE that the Keychain
     /// lookup inside `resolve_token` is what prints a native "Username
     /// and password must be provided" diagnostic straight to stderr on
     /// macOS, independent of the Result it returns — so callers that can
     /// do without a cached login (a token here is a nice-to-have for a
     /// higher API rate limit, not a requirement) should use this instead.
     pub fn resolve_token_no_keychain() -> Result<Option<String>> {
-        for var in ["GHX_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
-            if let Ok(t) = std::env::var(var) {
-                if !t.is_empty() {
-                    return Ok(Some(t));
-                }
-            }
+        if let Some(token) = environment_token() {
+            return Ok(Some(token));
+        }
+        if let Some(token) = read_private_credential(&credential_path()?)? {
+            return Ok(Some(token));
         }
         Ok(Self::load()?.token_fallback)
     }
 
-    /// Resolve the token to use: env vars take precedence over the cached
-    /// login, matching gh's own GH_TOKEN/GITHUB_TOKEN precedence
-    /// convention. Falls back to the OS credential store entry for the
-    /// last logged-in username, or the plaintext fallback if that's what
-    /// login had to use.
+    /// Resolve the token to use without opening the OS credential store during
+    /// ordinary command startup. Login mirrors the token there, but automatic
+    /// reads use the stable owner-only credential file so a stale Keychain ACL
+    /// cannot prompt, hang, or make local commands appear logged out.
     pub fn resolve_token() -> Result<Option<String>> {
-        for var in ["GHX_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
-            if let Ok(t) = std::env::var(var) {
-                if !t.is_empty() {
-                    return Ok(Some(t));
-                }
-            }
-        }
+        Self::resolve_token_no_keychain()
+    }
+}
 
-        let cfg = Self::load()?;
-        if let Some(token) = cfg.token_fallback {
-            return Ok(Some(token));
-        }
-        // Honor the keychain opt-out on reads too, so no prompt ever appears.
-        if std::env::var_os("GHX_NO_KEYCHAIN").is_some() {
-            return Ok(None);
-        }
-        let Some(username) = cfg.username else {
-            return Ok(None);
-        };
-        match keyring_entry(&username)?.get_password() {
-            Ok(token) => Ok(Some(token)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e).context("reading token from the OS credential store"),
-        }
+#[cfg(test)]
+mod tests {
+    use super::{read_private_credential, write_private_credential};
+
+    #[test]
+    fn private_credential_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials");
+        write_private_credential(&path, "first-token").unwrap();
+        assert_eq!(
+            read_private_credential(&path).unwrap().as_deref(),
+            Some("first-token")
+        );
+        write_private_credential(&path, "replacement-token").unwrap();
+        assert_eq!(
+            read_private_credential(&path).unwrap().as_deref(),
+            Some("replacement-token")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_credential_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials");
+        write_private_credential(&path, "token").unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

@@ -253,23 +253,31 @@ fn create(
     };
 
     let repo = git::init_repo(&path, Some(&clone_url))?;
-
-    // A README gives the initial commit real content; don't overwrite one the
-    // user already has (relevant with --here).
-    let readme = path.join("README.md");
-    if !readme.exists() {
-        std::fs::write(&readme, format!("# {repo_name}\n"))
-            .with_context(|| format!("writing {}", readme.display()))?;
-    }
-
-    let short = git::commit_all_in(&repo, "Initial commit")?;
-    println!("{} Initialized local repo ({short})", "✓".green().bold());
+    let existing_branch = repo.head().ok().and_then(|head| {
+        head.is_branch()
+            .then(|| head.shorthand().map(str::to_string))
+            .flatten()
+    });
+    let branch = if let Some(branch) = existing_branch {
+        println!("{} Added origin to existing local repo", "✓".green().bold());
+        branch
+    } else {
+        // A README gives a new repository's first commit real content.
+        let readme = path.join("README.md");
+        if !readme.exists() {
+            std::fs::write(&readme, format!("# {repo_name}\n"))
+                .with_context(|| format!("writing {}", readme.display()))?;
+        }
+        let short = git::commit_all_in(&repo, "Initial commit")?;
+        println!("{} Initialized local repo ({short})", "✓".green().bold());
+        "main".to_string()
+    };
 
     if no_push {
         println!("Skipped push (--no-push). Push later with `ghx push`.");
     } else {
-        git::push_branch(&repo, "origin", "main")?;
-        println!("{} Pushed main to origin", "✓".green().bold());
+        git::push_branch(&repo, "origin", &branch)?;
+        println!("{} Pushed {} to origin", "✓".green().bold(), branch);
     }
 
     if !here {

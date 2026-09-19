@@ -17,8 +17,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "==> cargo build --release"
-cargo build --release
+bash ./build.sh
 
 BIN="target/release/ghx"
 if [ ! -f "$BIN" ]; then

@@ -71,10 +71,11 @@ The TUI is automatically skipped in non-interactive contexts (pipes, CI, scripts
 ghx auth login
 ```
 
-Tokens are stored in the OS credential store (Windows Credential Manager, macOS Keychain,
-or the Linux Secret Service) keyed by username. On a machine with no reachable credential
-store, ghx falls back to a plaintext config file with a warning. `GHX_TOKEN`, `GH_TOKEN`,
-and `GITHUB_TOKEN` environment variables all take precedence over a stored login.
+Tokens are stored in an owner-only credential file and mirrored to the OS credential store
+(Windows Credential Manager, macOS Keychain, or the Linux Secret Service) when available.
+This keeps login intact if the OS store loses or refuses its entry. `GHX_NO_KEYCHAIN=1`
+skips the OS store. `GHX_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN` environment variables all
+take precedence over a stored login.
 
 ## Private email
 

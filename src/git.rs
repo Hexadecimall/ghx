@@ -12,10 +12,10 @@ use std::path::Path;
 /// Resolve the author/committer signature for commits and tags.
 ///
 /// Privacy mode — enabled by the `GHX_PRIVATE_EMAIL` environment variable or the
-/// persisted `private_email` config flag — replaces the git-config email with the
-/// **authenticated user's own** GitHub no-reply address
+/// persisted `private_email` config flag — replaces the git-config identity with
+/// the **authenticated user's own** GitHub name and no-reply address
 /// (`<login>@users.noreply.github.com`), so a real email address is never written
-/// into commit history. The name is preserved. Off by default.
+/// into commit history. Off by default.
 fn ghx_signature(repo: &Repository) -> Result<git2::Signature<'static>> {
     let base = repo
         .signature()
@@ -27,9 +27,8 @@ fn ghx_signature(repo: &Repository) -> Result<git2::Signature<'static>> {
     let cfg_on = cfg.as_ref().map(|c| c.private_email).unwrap_or(false);
     if env_on || cfg_on {
         if let Some(login) = cfg.and_then(|c| c.username) {
-            let name = base.name().unwrap_or(&login).to_string();
             let email = format!("{login}@users.noreply.github.com");
-            return git2::Signature::now(&name, &email)
+            return git2::Signature::now(&login, &email)
                 .context("building private-email signature");
         }
     }
@@ -356,6 +355,7 @@ pub fn status() -> Result<Vec<(String, String)>> {
     let repo = open_current()?;
     let mut opts = StatusOptions::new();
     opts.include_untracked(true);
+    opts.recurse_untracked_dirs(true);
     let statuses = repo.statuses(Some(&mut opts))?;
 
     let mut out = Vec::new();
@@ -474,6 +474,7 @@ pub fn status_detailed() -> Result<Vec<FileStatus>> {
     let repo = open_current()?;
     let mut opts = StatusOptions::new();
     opts.include_untracked(true);
+    opts.recurse_untracked_dirs(true);
     let statuses = repo.statuses(Some(&mut opts))?;
 
     let mut out = Vec::new();
@@ -582,22 +583,68 @@ pub fn add_all() -> Result<()> {
 
 pub fn add(paths: &[String]) -> Result<()> {
     let repo = open_current()?;
-    for p in paths {
-        let rel = Path::new(p);
-        if stage_lfs_aware(&repo, rel)? {
-            continue;
+    add_in(&repo, paths)
+}
+
+fn add_in(repo: &Repository, paths: &[String]) -> Result<()> {
+    let workdir = repo.workdir().context("repository has no working directory")?;
+    let mut options = StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repo.statuses(Some(&mut options))?;
+    let changes: Vec<String> = statuses
+        .iter()
+        .filter_map(|entry| entry.path().map(str::to_string))
+        .collect();
+
+    for requested in paths {
+        let requested_path = Path::new(requested);
+        if requested_path.is_absolute() {
+            bail!("repo path `{requested}` should be relative");
         }
-        let mut index = repo.index()?;
-        index
-            .add_path(rel)
-            .with_context(|| format!("adding {p}"))?;
-        index.write()?;
+        let requested_is_root = requested_path == Path::new(".");
+        let requested_is_directory = workdir.join(requested_path).is_dir();
+        let matching: Vec<String> = changes
+            .iter()
+            .filter(|candidate| {
+                let candidate_path = Path::new(candidate);
+                requested_is_root
+                    || candidate_path == requested_path
+                    || (requested_is_directory && candidate_path.starts_with(requested_path))
+            })
+            .cloned()
+            .collect();
+
+        if matching.is_empty() {
+            bail!("path `{requested}` has no changes to stage");
+        }
+
+        for candidate in matching {
+            let candidate_path = Path::new(&candidate);
+            if stage_lfs_aware(&repo, candidate_path)? {
+                continue;
+            }
+            let mut index = repo.index()?;
+            if workdir.join(candidate_path).exists() {
+                index
+                    .add_path(candidate_path)
+                    .with_context(|| format!("adding {candidate}"))?;
+            } else {
+                index
+                    .remove_path(candidate_path)
+                    .with_context(|| format!("staging deletion of {candidate}"))?;
+            }
+            index.write()?;
+        }
     }
     Ok(())
 }
 
 pub fn commit(message: &str) -> Result<String> {
     let repo = open_current()?;
+    commit_in(&repo, message)
+}
+
+fn commit_in(repo: &Repository, message: &str) -> Result<String> {
     let sig = ghx_signature(&repo)?;
     let mut index = repo.index()?;
     let tree_id = index.write_tree()?;
@@ -613,6 +660,17 @@ pub fn commit(message: &str) -> Result<String> {
         .and_then(|r| r.peel_to_commit().ok());
     let mut parents: Vec<&git2::Commit> = parent.iter().collect();
     parents.extend(merge_parent.iter());
+
+    if merge_parent.is_none()
+        && parent
+            .as_ref()
+            .is_some_and(|parent_commit| parent_commit.tree_id() == tree_id)
+    {
+        bail!("nothing staged to commit");
+    }
+    if parent.is_none() && index.is_empty() {
+        bail!("nothing staged to commit");
+    }
 
     let oid = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
     if merge_parent.is_some() {
@@ -1278,5 +1336,57 @@ mod tests {
         let head = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(head.summary(), Some("Initial commit"));
         assert_eq!(head.parent_count(), 0);
+    }
+
+    #[test]
+    fn commit_refuses_an_unchanged_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path(), None).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test User").unwrap();
+        config.set_str("user.email", "test@example.invalid").unwrap();
+        std::fs::write(directory.path().join("README.md"), "initial\n").unwrap();
+        commit_all_in(&repo, "Initial commit").unwrap();
+
+        let error = commit_in(&repo, "Empty commit").unwrap_err();
+        assert!(error.to_string().contains("nothing staged to commit"));
+
+        std::fs::write(directory.path().join("README.md"), "not staged\n").unwrap();
+        let error = commit_in(&repo, "Still empty").unwrap_err();
+        assert!(error.to_string().contains("nothing staged to commit"));
+    }
+
+    #[test]
+    fn add_accepts_a_directory_and_repository_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path(), None).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test User").unwrap();
+        config.set_str("user.email", "test@example.invalid").unwrap();
+        std::fs::write(directory.path().join("README.md"), "initial\n").unwrap();
+        commit_all_in(&repo, "Initial commit").unwrap();
+
+        std::fs::create_dir_all(directory.path().join("src/nested")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(directory.path().join("src/nested/lib.rs"), "pub fn value() {}\n").unwrap();
+        add_in(&repo, &["src".to_string()]).unwrap();
+
+        let mut options = StatusOptions::new();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        let statuses = repo.statuses(Some(&mut options)).unwrap();
+        assert!(statuses.iter().any(|entry| {
+            entry.path() == Some("src/main.rs") && entry.status().is_index_new()
+        }));
+        assert!(statuses.iter().any(|entry| {
+            entry.path() == Some("src/nested/lib.rs") && entry.status().is_index_new()
+        }));
+
+        commit_in(&repo, "Add sources").unwrap();
+        std::fs::write(directory.path().join("root.txt"), "root\n").unwrap();
+        add_in(&repo, &[".".to_string()]).unwrap();
+        let statuses = repo.statuses(Some(&mut options)).unwrap();
+        assert!(statuses.iter().any(|entry| {
+            entry.path() == Some("root.txt") && entry.status().is_index_new()
+        }));
     }
 }

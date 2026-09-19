@@ -53,12 +53,52 @@ if [ ! -f "$BIN" ]; then
     exit 1
 fi
 
+# Vendored OpenSSL compiles its temporary install prefix into two fallback
+# directory strings even though this static build disables modules. Replace
+# only those inert defaults with stable runtime paths before signing. The
+# replacement is padded to the original byte length so the executable layout
+# does not move.
+scrub_openssl_build_paths() {
+    local binary="$1"
+    local leaked_path replacement
+    while IFS= read -r leaked_path; do
+        case "$leaked_path" in
+        */openssl-build/install/lib/engines-3)
+            replacement="/usr/local/lib/ghx/openssl/engines-3"
+            ;;
+        */openssl-build/install/lib/ossl-modules)
+            replacement="/usr/local/lib/ghx/openssl/ossl-modules"
+            ;;
+        *) continue ;;
+        esac
+        GHX_SCRUB_FROM="$leaked_path" GHX_SCRUB_TO="$replacement" perl -0pi -e '
+            BEGIN {
+                $from = $ENV{"GHX_SCRUB_FROM"};
+                $to = $ENV{"GHX_SCRUB_TO"};
+                die "replacement is longer than embedded path\n" if length($to) > length($from);
+                $padded = $to . ("\0" x (length($from) - length($to)));
+            }
+            s/\Q$from\E/$padded/g;
+        ' "$binary"
+    done < <(strings "$binary" | grep '/openssl-build/install/lib/' || true)
+}
+
+scrub_openssl_build_paths "$BIN"
+
+if strings "$BIN" | grep -F "$HOME/" >/dev/null; then
+    echo "Build contains a private home-directory path." >&2
+    exit 1
+fi
+
 OS="$(uname -s)"
 
 case "$OS" in
 Darwin)
     if [ -z "${GHX_SIGN_IDENTITY:-}" ]; then
-        echo "==> Skipping codesign (GHX_SIGN_IDENTITY not set). Binary: $BIN"
+        echo "==> Applying ad-hoc signature"
+        codesign --force --sign - "$BIN"
+        codesign --verify --verbose=2 "$BIN"
+        echo "==> Done: $BIN (ad-hoc signed)"
         exit 0
     fi
 
