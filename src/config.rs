@@ -27,6 +27,10 @@ pub struct Config {
     /// channel than what's currently installed can be flagged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_tag: Option<String>,
+    /// Suppresses the optional maintenance-account setup prompt after the
+    /// user explicitly chooses "don't ask again".
+    #[serde(default)]
+    pub skip_maintenance_group_prompt: bool,
 }
 
 const KEYRING_SERVICE: &str = "ghx";

@@ -3,7 +3,7 @@ use crate::config::Config;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 const REPO_OWNER: &str = "Eclipser9-20";
 const REPO_NAME: &str = "ghx";
@@ -68,32 +68,68 @@ fn find_release(client: &Client, channel: &str) -> Result<Value> {
     }
 }
 
-/// Best-effort, idempotent: creates the shared maintenance group if it
-/// doesn't already exist, so a system-wide install stays updatable by
-/// anyone added to that group even if the installer script was never run
-/// again after the group convention was introduced. Silently does nothing
-/// when the caller lacks permission to create groups (e.g. a per-user
-/// install, or an unprivileged account) — that's expected, not an error.
+/// Best-effort, idempotent: verifies the shared maintenance group so a
+/// system-wide install remains updatable. On macOS, creating a missing group
+/// requires explicit consent before the administrator permission dialog is
+/// shown; that prompt can also be disabled permanently.
 fn ensure_maintenance_group() {
     const GROUP_NAME: &str = "_GHXmaintenance";
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let exists = std::process::Command::new("dscacheutil")
+            .args(["-q", "group", "-a", "name", GROUP_NAME])
+            .output()
+            .map(|output| output.status.success() && !output.stdout.is_empty())
+            .unwrap_or(false);
+        if exists {
+            return;
+        }
+        let mut config = Config::load().unwrap_or_default();
+        if config.skip_maintenance_group_prompt || !std::io::stdin().is_terminal() {
+            return;
+        }
+
+        print!(
+            "GHX's maintenance account is missing. Create it? [y]es / [n]o / [d]on't ask again: "
+        );
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            return;
+        }
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => {
+                let script = format!(
+                    "do shell script \"/usr/sbin/dseditgroup -o create {GROUP_NAME}\" with administrator privileges"
+                );
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .status();
+            }
+            "d" | "don't ask again" | "dont ask again" | "never" => {
+                config.skip_maintenance_group_prompt = true;
+                if let Err(error) = config.save() {
+                    eprintln!(
+                        "warning: could not save the maintenance-account preference: {error}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let exists = std::process::Command::new("getent")
             .args(["group", GROUP_NAME])
             .output()
-            .map(|o| o.status.success())
+            .map(|output| output.status.success())
             .unwrap_or(false);
         if !exists {
-            if cfg!(target_os = "macos") {
-                let _ = std::process::Command::new("dseditgroup")
-                    .args(["-o", "create", GROUP_NAME])
-                    .status();
-            } else {
-                let _ = std::process::Command::new("groupadd")
-                    .arg(GROUP_NAME)
-                    .status();
-            }
+            let _ = std::process::Command::new("groupadd")
+                .arg(GROUP_NAME)
+                .status();
         }
     }
 
@@ -102,7 +138,7 @@ fn ensure_maintenance_group() {
         let exists = std::process::Command::new("net")
             .args(["localgroup", GROUP_NAME])
             .output()
-            .map(|o| o.status.success())
+            .map(|output| output.status.success())
             .unwrap_or(false);
         if !exists {
             let _ = std::process::Command::new("net")
