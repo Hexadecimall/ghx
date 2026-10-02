@@ -214,8 +214,17 @@ fn status() -> Result<()> {
             let login = user.get("login").and_then(|v| v.as_str()).unwrap_or("?");
             println!("{} Logged in as {}", "✓".green().bold(), login.bold());
         }
-        Err(e) => {
-            println!("{} Stored token is invalid: {e}", "✗".red().bold());
+        Err(error) => {
+            let detail = format!("{error:#}");
+            let normalized = detail.to_ascii_lowercase();
+            if normalized.contains("401")
+                || normalized.contains("bad credentials")
+                || normalized.contains("unauthorized")
+            {
+                println!("{} Stored token is invalid: {detail}", "✗".red().bold());
+            } else {
+                println!("{} Could not verify login: {detail}", "!".yellow().bold());
+            }
         }
     }
     Ok(())

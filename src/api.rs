@@ -23,6 +23,42 @@ fn url_for(path: &str) -> String {
     format!("{API_BASE}/{}", path.trim_start_matches('/'))
 }
 
+fn github_error_message(text: &str) -> String {
+    let Ok(body) = serde_json::from_str::<Value>(text) else {
+        return text.to_string();
+    };
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or(text);
+    let details = body
+        .get("errors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|detail| {
+            if let Some(detail) = detail.as_str() {
+                return Some(detail.to_string());
+            }
+            let field = detail.get("field").and_then(Value::as_str);
+            let explanation = detail
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| detail.get("code").and_then(Value::as_str));
+            match (field, explanation) {
+                (Some(field), Some(explanation)) => Some(format!("{field}: {explanation}")),
+                (None, Some(explanation)) => Some(explanation.to_string()),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if details.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message} ({})", details.join("; "))
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::blocking::Client,
@@ -267,10 +303,7 @@ impl Client {
         let status = resp.status();
         let text = resp.text().context("reading response body")?;
         if !status.is_success() {
-            let message = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))
-                .unwrap_or_else(|| text.clone());
+            let message = github_error_message(&text);
             bail!("GitHub API error ({status}): {message}");
         }
         serde_json::from_str(&text)
@@ -280,7 +313,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::url_for;
+    use super::{github_error_message, url_for};
 
     #[test]
     fn a_path_reaches_the_api_with_or_without_its_slash() {
@@ -314,5 +347,14 @@ mod tests {
         ] {
             assert_eq!(url_for(full), full);
         }
+    }
+
+    #[test]
+    fn api_errors_include_field_details() {
+        let response = r#"{"message":"Repository creation failed.","errors":[{"resource":"Repository","field":"name","code":"custom","message":"name already exists on this account"}]}"#;
+        assert_eq!(
+            github_error_message(response),
+            "Repository creation failed. (name: name already exists on this account)"
+        );
     }
 }
