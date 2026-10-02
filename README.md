@@ -73,9 +73,10 @@ ghx auth login
 
 Tokens are stored in an owner-only credential file and mirrored to the OS credential store
 (Windows Credential Manager, macOS Keychain, or the Linux Secret Service) when available.
-This keeps login intact if the OS store loses or refuses its entry. `GHX_NO_KEYCHAIN=1`
-skips the OS store. `GHX_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN` environment variables all
-take precedence over a stored login.
+This keeps login intact if the OS store loses or refuses its entry. Expiring OAuth tokens
+are refreshed automatically and the rotated token pair is saved atomically.
+`GHX_NO_KEYCHAIN=1` skips the OS store. `GHX_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN`
+environment variables all take precedence over a stored login.
 
 ## Private email
 

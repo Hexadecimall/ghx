@@ -153,9 +153,14 @@ pub fn run(client: &Client, channel: &str, yes: bool) -> Result<()> {
     let channel = channel.to_ascii_lowercase();
     let release = find_release(client, &channel)?;
     let tag = release["tag_name"].as_str().unwrap_or("?").to_string();
+    let release_id = release["id"]
+        .as_u64()
+        .context("release has no numeric id")?;
 
-    let installed_tag = Config::load().ok().and_then(|c| c.installed_tag);
-    if installed_tag.as_deref() == Some(tag.as_str()) {
+    let installed = Config::load().unwrap_or_default();
+    if installed.installed_tag.as_deref() == Some(tag.as_str())
+        && installed.installed_release_id == Some(release_id)
+    {
         println!("Already up to date ({tag}).");
         return Ok(());
     }
@@ -222,7 +227,7 @@ pub fn run(client: &Client, channel: &str, yes: bool) -> Result<()> {
     std::fs::rename(&staged, &current_exe).context("installing the new binary")?;
     let _ = std::fs::remove_file(&backup);
 
-    if let Err(e) = Config::set_installed_tag(&tag) {
+    if let Err(e) = Config::set_installed_release(&tag, release_id) {
         eprintln!("warning: could not record the installed version: {e}");
     }
 

@@ -1,5 +1,5 @@
 use crate::api::Client;
-use crate::config::Config;
+use crate::config::{AuthCredential, Config};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde::Deserialize;
@@ -52,7 +52,7 @@ fn login_with_token() -> Result<()> {
     if let Ok(token) = std::env::var("GHX_TOKEN") {
         let token = token.trim().to_string();
         if !token.is_empty() {
-            return save_and_verify(token);
+            return save_and_verify(AuthCredential::personal_access_token(token));
         }
     }
     eprint!("Paste your GitHub personal access token: ");
@@ -65,7 +65,7 @@ fn login_with_token() -> Result<()> {
     if token.is_empty() {
         bail!("no token provided");
     }
-    save_and_verify(token)
+    save_and_verify(AuthCredential::personal_access_token(token))
 }
 
 #[derive(Deserialize)]
@@ -81,8 +81,15 @@ struct DeviceCodeResp {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TokenPollResp {
-    Ok { access_token: String },
-    Pending { error: String },
+    Ok {
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<u64>,
+        refresh_token_expires_in: Option<u64>,
+    },
+    Pending {
+        error: String,
+    },
 }
 
 /// ghx's own GitHub OAuth App client id, used for the device-flow login so
@@ -108,7 +115,7 @@ fn login_device_flow() -> Result<()> {
         .form(&[
             ("client_id", client_id.as_str()),
             // `workflow` is needed to push `.github/workflows/*` files.
-            ("scope", "repo read:org workflow"),
+            ("scope", "repo read:org workflow offline_access"),
         ])
         .send()
         .context("requesting device code")?
@@ -145,7 +152,24 @@ fn login_device_flow() -> Result<()> {
             serde_json::from_value(resp.clone()).context("unexpected token response shape")?;
 
         match parsed {
-            TokenPollResp::Ok { access_token } => return save_and_verify(access_token),
+            TokenPollResp::Ok {
+                access_token,
+                refresh_token,
+                expires_in,
+                refresh_token_expires_in,
+            } => {
+                if expires_in.is_some() && refresh_token.is_none() {
+                    bail!("GitHub returned an expiring access token without a refresh token");
+                }
+                let credential = AuthCredential::oauth(
+                    access_token,
+                    refresh_token,
+                    expires_in,
+                    refresh_token_expires_in,
+                    client_id.clone(),
+                );
+                return save_and_verify(credential);
+            }
             TokenPollResp::Pending { error } => match error.as_str() {
                 "authorization_pending" => continue,
                 "slow_down" => {
@@ -160,8 +184,8 @@ fn login_device_flow() -> Result<()> {
     }
 }
 
-fn save_and_verify(token: String) -> Result<()> {
-    let client = Client::new(Some(token.clone()))?;
+fn save_and_verify(credential: AuthCredential) -> Result<()> {
+    let client = Client::new(Some(credential.access_token().to_string()))?;
     let user: Value = client
         .get("/user")
         .context("token did not work — verify it's valid and has the required scopes")?;
@@ -171,7 +195,7 @@ fn save_and_verify(token: String) -> Result<()> {
         .unwrap_or("unknown")
         .to_string();
 
-    Config::store_login(&login, &token)?;
+    Config::store_login(&login, &credential)?;
 
     println!("{} Logged in as {}", "✓".green().bold(), login.bold());
     Ok(())
