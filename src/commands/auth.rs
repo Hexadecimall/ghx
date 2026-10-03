@@ -5,6 +5,7 @@ use colored::Colorize;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -102,6 +103,48 @@ enum TokenPollResp {
 ///
 const DEFAULT_CLIENT_ID: &str = "Ov23liR3in1b9Tvpbw7U";
 
+fn copy_device_code(code: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("starting pbcopy")?;
+
+    #[cfg(target_os = "windows")]
+    let mut child = Command::new("cmd")
+        .args(["/C", "clip"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("starting clip")?;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut child = [
+        ("wl-copy", Vec::<&str>::new()),
+        ("xclip", vec!["-selection", "clipboard"]),
+        ("xsel", vec!["--clipboard", "--input"]),
+    ]
+    .into_iter()
+    .find_map(|(program, arguments)| {
+        Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .spawn()
+            .ok()
+    })
+    .context("no supported clipboard command found")?;
+
+    child
+        .stdin
+        .take()
+        .context("clipboard command has no standard input")?
+        .write_all(code.as_bytes())?;
+    let status = child.wait().context("waiting for clipboard command")?;
+    if !status.success() {
+        bail!("clipboard command exited with {status}");
+    }
+    Ok(())
+}
+
 fn login_device_flow() -> Result<()> {
     let client_id = std::env::var("GHX_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.to_string());
 
@@ -122,10 +165,16 @@ fn login_device_flow() -> Result<()> {
         .json()
         .context("parsing device code response")?;
 
-    println!(
-        "First, copy your one-time code: {}",
-        device.user_code.bold().green()
-    );
+    match copy_device_code(&device.user_code) {
+        Ok(()) => println!(
+            "One-time code copied to the clipboard: {}",
+            device.user_code.bold().green()
+        ),
+        Err(error) => {
+            eprintln!("warning: could not copy the one-time code: {error:#}");
+            println!("Copy this one-time code: {}", device.user_code.bold().green());
+        }
+    }
     println!("Then visit: {}", device.verification_uri.underline());
     let _ = open::that(&device.verification_uri);
 
