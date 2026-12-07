@@ -1,9 +1,11 @@
 use crate::api::Client;
-use crate::git::{self, GhRepo};
+use crate::git::{self, ForkRemoteOutcome, GhRepo};
 use anyhow::{Context, Result};
 use colored::Colorize;
-use serde_json::{json, Value};
-use std::path::PathBuf;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 #[derive(clap::Subcommand)]
 pub enum RepoCommand {
@@ -18,6 +20,32 @@ pub enum RepoCommand {
         repo: String,
         /// Directory to clone into (defaults to the repo name)
         dir: Option<String>,
+    },
+    /// Fork a repository on GitHub
+    Fork {
+        /// owner/repo (or GitHub URL) to fork; defaults to the current directory's repo
+        repo: Option<String>,
+        /// Fork into an organization instead of your personal account
+        #[arg(long)]
+        org: Option<String>,
+        /// Custom name for the forked repository
+        #[arg(long = "fork-name")]
+        fork_name: Option<String>,
+        /// Copy only the default branch
+        #[arg(long)]
+        default_branch_only: bool,
+        /// Clone the fork locally and add an upstream remote
+        #[arg(long)]
+        clone: bool,
+        /// Directory to clone into (only used with --clone)
+        #[arg(long, requires = "clone")]
+        dir: Option<String>,
+        /// Point a remote in the current git repository at the fork
+        #[arg(long, conflicts_with = "clone")]
+        remote: bool,
+        /// Remote name for --remote (defaults to "origin", renaming existing "origin" to "upstream")
+        #[arg(long, requires = "remote")]
+        remote_name: Option<String>,
     },
     /// List repositories for the authenticated user
     List {
@@ -125,6 +153,26 @@ pub fn run(client: &Client, cmd: RepoCommand) -> Result<()> {
     match cmd {
         RepoCommand::View { repo } => view(client, repo),
         RepoCommand::Clone { repo, dir } => clone(&repo, dir),
+        RepoCommand::Fork {
+            repo,
+            org,
+            fork_name,
+            default_branch_only,
+            clone,
+            dir,
+            remote,
+            remote_name,
+        } => fork(
+            client,
+            repo,
+            org,
+            fork_name,
+            default_branch_only,
+            clone,
+            dir,
+            remote,
+            remote_name,
+        ),
         RepoCommand::List { limit } => list(client, limit),
         RepoCommand::Create {
             name,
@@ -200,6 +248,164 @@ fn clone(repo: &str, dir: Option<String>) -> Result<()> {
     let (owner, name) = git::parse_slug(repo)?;
     let url = format!("https://github.com/{owner}/{name}.git");
     git::clone(&url, dir.as_ref().map(std::path::Path::new))
+}
+
+fn resolve_repo_spec(repo: Option<String>) -> Result<(String, String)> {
+    match repo {
+        Some(spec) => {
+            if let Some(parsed) = GhRepo::parse(&spec) {
+                return Ok((parsed.owner, parsed.name));
+            }
+            let (owner, name) = git::parse_slug(&spec)?;
+            let cleaned_name = name.trim_end_matches('/').trim_end_matches(".git").to_string();
+            if cleaned_name.is_empty() || cleaned_name.contains('/') {
+                anyhow::bail!("expected \"owner/repo\", got \"{spec}\"");
+            }
+            Ok((owner, cleaned_name))
+        }
+        None => {
+            let detected = GhRepo::detect()?;
+            Ok((detected.owner, detected.name))
+        }
+    }
+}
+
+fn build_fork_payload(
+    org: Option<&str>,
+    fork_name: Option<&str>,
+    default_branch_only: bool,
+) -> Value {
+    let mut payload = Map::new();
+    if let Some(organization) = org {
+        payload.insert("organization".to_string(), json!(organization));
+    }
+    if let Some(custom_name) = fork_name {
+        payload.insert("name".to_string(), json!(custom_name));
+    }
+    if default_branch_only {
+        payload.insert("default_branch_only".to_string(), json!(true));
+    }
+    Value::Object(payload)
+}
+
+fn clone_fork_with_retry(clone_url: &str, target_dir: &Path) -> Result<(git2::Repository, PathBuf)> {
+    let target_existed = target_dir.exists();
+    let backoff_seconds = [1u64, 2, 2, 3, 3];
+
+    for (attempt, delay) in backoff_seconds.iter().copied().enumerate() {
+        match git::clone_into(clone_url, Some(target_dir)) {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                if target_existed {
+                    return Err(err);
+                }
+                if target_dir.exists() {
+                    let _ = std::fs::remove_dir_all(target_dir);
+                }
+                if attempt == 0 {
+                    eprintln!("Waiting for GitHub to finish preparing the fork...");
+                }
+                thread::sleep(Duration::from_secs(delay));
+            }
+        }
+    }
+
+    git::clone_into(clone_url, Some(target_dir))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fork(
+    client: &Client,
+    repo: Option<String>,
+    org: Option<String>,
+    fork_name: Option<String>,
+    default_branch_only: bool,
+    clone_fork: bool,
+    dir: Option<String>,
+    configure_remote: bool,
+    remote_name: Option<String>,
+) -> Result<()> {
+    client.require_token()?;
+    let (owner, name) = resolve_repo_spec(repo)?;
+    let payload = build_fork_payload(org.as_deref(), fork_name.as_deref(), default_branch_only);
+    let data: Value = client.post(&format!("/repos/{owner}/{name}/forks"), &payload)?;
+
+    let fork_repo_name = data["name"]
+        .as_str()
+        .or(fork_name.as_deref())
+        .unwrap_or(&name);
+    let full_name = data["full_name"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if let Some(organization) = org.as_deref() {
+                format!("{organization}/{fork_repo_name}")
+            } else {
+                fork_repo_name.to_string()
+            }
+        });
+    let html_url = data["html_url"].as_str().unwrap_or("");
+    let clone_url = data["clone_url"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{full_name}.git"));
+    let upstream_url = data["parent"]["clone_url"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{owner}/{name}.git"));
+
+    println!(
+        "{} Forked {owner}/{name} -> {}",
+        "✓".green().bold(),
+        full_name.bold()
+    );
+    if !html_url.is_empty() {
+        println!("{}", html_url.underline());
+    }
+
+    if clone_fork {
+        let target_dir = PathBuf::from(dir.as_deref().unwrap_or(fork_repo_name));
+        let (cloned_repo, resolved_dir) = clone_fork_with_retry(&clone_url, &target_dir)?;
+        git::ensure_remote(&cloned_repo, "upstream", &upstream_url)?;
+        println!(
+            "{} Cloned {} into {}",
+            "✓".green().bold(),
+            full_name.bold(),
+            resolved_dir.display()
+        );
+        println!(
+            "{} Added upstream remote ({upstream_url})",
+            "✓".green().bold()
+        );
+        println!("\n  cd {}", resolved_dir.display());
+    } else if configure_remote {
+        let chosen_remote = remote_name.as_deref().unwrap_or("origin");
+        let local_repo = git::open_current()?;
+        match git::configure_fork_remote(&local_repo, chosen_remote, &clone_url)? {
+            ForkRemoteOutcome::RenamedOriginToUpstream => {
+                println!(
+                    "{} Renamed origin -> upstream, set origin to {clone_url}",
+                    "✓".green().bold()
+                );
+            }
+            ForkRemoteOutcome::AddedRemote => {
+                println!(
+                    "{} Added remote {} ({clone_url})",
+                    "✓".green().bold(),
+                    chosen_remote.cyan()
+                );
+            }
+            ForkRemoteOutcome::UpdatedRemote => {
+                println!(
+                    "{} Updated remote {} ({clone_url})",
+                    "✓".green().bold(),
+                    chosen_remote.cyan()
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn create(
@@ -422,4 +628,48 @@ fn list(client: &Client, limit: u32) -> Result<()> {
         println!("{name:<45} {tag}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_fork_payload, resolve_repo_spec};
+    use serde_json::json;
+
+    #[test]
+    fn fork_payload_omits_unset_fields() {
+        assert_eq!(build_fork_payload(None, None, false), json!({}));
+    }
+
+    #[test]
+    fn fork_payload_includes_org_name_and_default_branch_only() {
+        assert_eq!(
+            build_fork_payload(Some("my-org"), Some("renamed-repo"), true),
+            json!({
+                "organization": "my-org",
+                "name": "renamed-repo",
+                "default_branch_only": true,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_repo_spec_accepts_slug_and_github_urls() {
+        assert_eq!(
+            resolve_repo_spec(Some("octocat/hello-world".to_string())).unwrap(),
+            ("octocat".to_string(), "hello-world".to_string())
+        );
+        assert_eq!(
+            resolve_repo_spec(Some("octocat/hello-world.git".to_string())).unwrap(),
+            ("octocat".to_string(), "hello-world".to_string())
+        );
+        assert_eq!(
+            resolve_repo_spec(Some("https://github.com/octocat/hello-world".to_string())).unwrap(),
+            ("octocat".to_string(), "hello-world".to_string())
+        );
+        assert_eq!(
+            resolve_repo_spec(Some("git@github.com:octocat/hello-world.git".to_string())).unwrap(),
+            ("octocat".to_string(), "hello-world".to_string())
+        );
+        assert!(resolve_repo_spec(Some("not-a-repo".to_string())).is_err());
+    }
 }

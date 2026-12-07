@@ -36,7 +36,7 @@ for detailed flags on a specific command.
 | Command | Description |
 |---|---|
 | `ghx auth` | Log in / out, check auth status |
-| `ghx repo` | View, create, delete repos; visibility, collaborators, branch protection |
+| `ghx repo` | View, create, fork, delete repos; visibility, collaborators, branch protection |
 | `ghx pr` | List, view, create, review, merge pull requests |
 | `ghx issue` | List, view, create, close issues |
 | `ghx run` | List, view, watch logs, rerun, or cancel Actions workflow runs |

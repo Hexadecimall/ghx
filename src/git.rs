@@ -61,30 +61,30 @@ impl GhRepo {
             .with_context(|| format!("could not parse GitHub owner/repo from remote url: {url}"))
     }
 
-    fn parse(url: &str) -> Option<GhRepo> {
-        let url = url.trim().trim_end_matches(".git");
+    pub fn parse(url: &str) -> Option<GhRepo> {
+        let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
 
-        if let Some(rest) = url.strip_prefix("git@github.com:") {
-            let mut parts = rest.splitn(2, '/');
-            return Some(GhRepo {
-                owner: parts.next()?.to_string(),
-                name: parts.next()?.to_string(),
-            });
-        }
-
-        if let Some(rest) = url
+        let rest = if let Some(remainder) = trimmed.strip_prefix("git@github.com:") {
+            remainder
+        } else if let Some(remainder) = trimmed
             .strip_prefix("https://github.com/")
-            .or_else(|| url.strip_prefix("http://github.com/"))
-            .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+            .or_else(|| trimmed.strip_prefix("http://github.com/"))
+            .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
         {
-            let mut parts = rest.splitn(2, '/');
-            return Some(GhRepo {
-                owner: parts.next()?.to_string(),
-                name: parts.next()?.to_string(),
-            });
-        }
+            remainder
+        } else {
+            return None;
+        };
 
-        None
+        let mut parts = rest.splitn(2, '/');
+        let owner = parts.next().filter(|segment| !segment.is_empty())?;
+        let name = parts
+            .next()
+            .filter(|segment| !segment.is_empty() && !segment.contains('/'))?;
+        Some(GhRepo {
+            owner: owner.to_string(),
+            name: name.to_string(),
+        })
     }
 }
 
@@ -314,14 +314,14 @@ fn do_push(remote: &mut git2::Remote, refspecs: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub fn clone(url: &str, dir: Option<&Path>) -> Result<()> {
-    let mut fo = FetchOptions::new();
-    fo.remote_callbacks(remote_callbacks());
+pub fn clone_into(url: &str, dir: Option<&Path>) -> Result<(Repository, std::path::PathBuf)> {
+    let mut fetch_options = FetchOptions::new();
+    fetch_options.remote_callbacks(remote_callbacks());
     let mut builder = git2::build::RepoBuilder::new();
-    builder.fetch_options(fo);
+    builder.fetch_options(fetch_options);
 
     let target = match dir {
-        Some(d) => d.to_path_buf(),
+        Some(path) => path.to_path_buf(),
         None => {
             let name = url
                 .trim_end_matches(".git")
@@ -332,9 +332,14 @@ pub fn clone(url: &str, dir: Option<&Path>) -> Result<()> {
         }
     };
 
-    builder
+    let repository = builder
         .clone(url, &target)
         .with_context(|| format!("cloning {url} into {}", target.display()))?;
+    Ok((repository, target))
+}
+
+pub fn clone(url: &str, dir: Option<&Path>) -> Result<()> {
+    clone_into(url, dir)?;
     Ok(())
 }
 
@@ -1005,6 +1010,72 @@ pub fn remote_add(name: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ForkRemoteOutcome {
+    RenamedOriginToUpstream,
+    AddedRemote,
+    UpdatedRemote,
+}
+
+/// Add a remote if missing, or update its URL if it already exists.
+pub fn ensure_remote(repository: &Repository, name: &str, url: &str) -> Result<()> {
+    if repository.find_remote(name).is_ok() {
+        repository
+            .remote_set_url(name, url)
+            .with_context(|| format!("updating remote {name}"))?;
+    } else {
+        repository
+            .remote(name, url)
+            .with_context(|| format!("adding remote {name}"))?;
+    }
+    Ok(())
+}
+
+/// Point a remote in `repository` at `fork_url`. When `remote_name` is
+/// `"origin"` and `"origin"` already points elsewhere while `"upstream"` is
+/// free, `"origin"` is renamed to `"upstream"` first so the parent repository
+/// stays reachable.
+pub fn configure_fork_remote(
+    repository: &Repository,
+    remote_name: &str,
+    fork_url: &str,
+) -> Result<ForkRemoteOutcome> {
+    if remote_name == "origin" {
+        if let Ok(existing_origin) = repository.find_remote("origin") {
+            let same_url = existing_origin.url() == Some(fork_url);
+            drop(existing_origin);
+            if same_url {
+                return Ok(ForkRemoteOutcome::UpdatedRemote);
+            }
+            if repository.find_remote("upstream").is_err() {
+                repository
+                    .remote_rename("origin", "upstream")
+                    .context("renaming origin remote to upstream")?;
+                repository
+                    .remote("origin", fork_url)
+                    .context("adding origin remote for fork")?;
+                return Ok(ForkRemoteOutcome::RenamedOriginToUpstream);
+            }
+            repository
+                .remote_set_url("origin", fork_url)
+                .context("updating origin remote URL")?;
+            return Ok(ForkRemoteOutcome::UpdatedRemote);
+        }
+    }
+
+    if repository.find_remote(remote_name).is_ok() {
+        repository
+            .remote_set_url(remote_name, fork_url)
+            .with_context(|| format!("updating remote {remote_name}"))?;
+        Ok(ForkRemoteOutcome::UpdatedRemote)
+    } else {
+        repository
+            .remote(remote_name, fork_url)
+            .with_context(|| format!("adding remote {remote_name}"))?;
+        Ok(ForkRemoteOutcome::AddedRemote)
+    }
+}
+
 pub fn remote_remove(name: &str) -> Result<()> {
     let repo = open_current()?;
     repo.remote_delete(name)
@@ -1388,5 +1459,106 @@ mod tests {
         assert!(statuses.iter().any(|entry| {
             entry.path() == Some("root.txt") && entry.status().is_index_new()
         }));
+    }
+
+    #[test]
+    fn gh_repo_parse_handles_https_ssh_and_trailing_slash() {
+        let https = GhRepo::parse("https://github.com/octocat/hello-world.git").unwrap();
+        assert_eq!(https.owner, "octocat");
+        assert_eq!(https.name, "hello-world");
+
+        let slash = GhRepo::parse("https://github.com/octocat/hello-world/").unwrap();
+        assert_eq!(slash.owner, "octocat");
+        assert_eq!(slash.name, "hello-world");
+
+        let ssh = GhRepo::parse("git@github.com:octocat/hello-world.git").unwrap();
+        assert_eq!(ssh.owner, "octocat");
+        assert_eq!(ssh.name, "hello-world");
+
+        assert!(GhRepo::parse("https://github.com/octocat/hello-world/issues").is_none());
+        assert!(GhRepo::parse("octocat/hello-world").is_none());
+    }
+
+    #[test]
+    fn configure_fork_remote_renames_origin_to_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent_url = "https://github.com/upstream-org/demo.git";
+        let fork_url = "https://github.com/fork-user/demo.git";
+        let repo = init_repo(directory.path(), Some(parent_url)).unwrap();
+
+        let outcome = configure_fork_remote(&repo, "origin", fork_url).unwrap();
+        assert_eq!(outcome, ForkRemoteOutcome::RenamedOriginToUpstream);
+        assert_eq!(repo.find_remote("upstream").unwrap().url(), Some(parent_url));
+        assert_eq!(repo.find_remote("origin").unwrap().url(), Some(fork_url));
+
+        // Re-running keeps upstream untouched.
+        let second = configure_fork_remote(&repo, "origin", fork_url).unwrap();
+        assert_eq!(second, ForkRemoteOutcome::UpdatedRemote);
+        assert_eq!(repo.find_remote("upstream").unwrap().url(), Some(parent_url));
+        assert_eq!(repo.find_remote("origin").unwrap().url(), Some(fork_url));
+    }
+
+    #[test]
+    fn configure_fork_remote_preserves_existing_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path(), Some("https://github.com/old/demo.git")).unwrap();
+        ensure_remote(&repo, "upstream", "https://github.com/original/demo.git").unwrap();
+
+        let fork_url = "https://github.com/fork-user/demo.git";
+        let outcome = configure_fork_remote(&repo, "origin", fork_url).unwrap();
+        assert_eq!(outcome, ForkRemoteOutcome::UpdatedRemote);
+        assert_eq!(
+            repo.find_remote("upstream").unwrap().url(),
+            Some("https://github.com/original/demo.git")
+        );
+        assert_eq!(repo.find_remote("origin").unwrap().url(), Some(fork_url));
+    }
+
+    #[test]
+    fn configure_fork_remote_adds_and_updates_named_remote() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path(), Some("https://github.com/original/demo.git")).unwrap();
+
+        let first_url = "https://github.com/fork-user/demo.git";
+        let added = configure_fork_remote(&repo, "fork", first_url).unwrap();
+        assert_eq!(added, ForkRemoteOutcome::AddedRemote);
+        assert_eq!(repo.find_remote("fork").unwrap().url(), Some(first_url));
+        assert_eq!(
+            repo.find_remote("origin").unwrap().url(),
+            Some("https://github.com/original/demo.git")
+        );
+
+        let second_url = "https://github.com/fork-org/demo.git";
+        let updated = configure_fork_remote(&repo, "fork", second_url).unwrap();
+        assert_eq!(updated, ForkRemoteOutcome::UpdatedRemote);
+        assert_eq!(repo.find_remote("fork").unwrap().url(), Some(second_url));
+    }
+
+    #[test]
+    fn clone_into_and_ensure_remote_configures_upstream() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source_path = workspace.path().join("source");
+        let source_repo = init_repo(&source_path, None).unwrap();
+        let mut config = source_repo.config().unwrap();
+        config.set_str("user.name", "Test User").unwrap();
+        config.set_str("user.email", "test@example.invalid").unwrap();
+        std::fs::write(source_path.join("README.md"), "# demo\n").unwrap();
+        commit_all_in(&source_repo, "Initial commit").unwrap();
+
+        let clone_path = workspace.path().join("cloned");
+        let source_url = source_path.to_str().unwrap();
+        let (cloned_repo, resolved_path) = clone_into(source_url, Some(&clone_path)).unwrap();
+        assert_eq!(resolved_path, clone_path);
+        ensure_remote(
+            &cloned_repo,
+            "upstream",
+            "https://github.com/original/demo.git",
+        )
+        .unwrap();
+
+        assert_eq!(
+            cloned_repo.find_remote("upstream").unwrap().url(),
+            Some("https://github.com/original/demo.git")
+        );
     }
 }
