@@ -70,6 +70,10 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Run unit tests
+        if: runner.os == 'Linux'
+        run: cargo test --release --target ${{ matrix.target }}
+
       - name: Stage asset
         shell: bash
         run: |

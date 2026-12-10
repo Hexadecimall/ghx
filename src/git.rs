@@ -720,14 +720,15 @@ fn add_candidates(repo: &Repository, paths: &[String]) -> Result<Vec<String>> {
             bail!("repo path `{requested}` should be relative");
         }
         let requested_is_root = requested_path == Path::new(".");
-        let requested_is_directory = workdir.join(requested_path).is_dir();
+        let requested_full = workdir.join(requested_path);
+        let requested_matches_prefix = requested_full.is_dir() || !requested_full.exists();
         let current_matches: Vec<String> = changes
             .iter()
             .filter(|candidate| {
                 let candidate_path = Path::new(candidate);
                 requested_is_root
                     || candidate_path == requested_path
-                    || (requested_is_directory && candidate_path.starts_with(requested_path))
+                    || (requested_matches_prefix && candidate_path.starts_with(requested_path))
             })
             .cloned()
             .collect();
@@ -810,42 +811,19 @@ fn untrack_in(repo: &Repository, paths: &[String]) -> Result<()> {
 
 fn add_in(repo: &Repository, paths: &[String]) -> Result<()> {
     let workdir = repo.workdir().context("repository has no working directory")?;
-    let mut options = StatusOptions::new();
-    options.include_untracked(true).recurse_untracked_dirs(true);
-    let statuses = repo.statuses(Some(&mut options))?;
-    let changes: Vec<String> = statuses
-        .iter()
-        .filter_map(|entry| entry.path().map(str::to_string))
-        .collect();
-
-    for requested in paths {
-        let requested_path = Path::new(requested);
-        if requested_path.is_absolute() {
-            bail!("repo path `{requested}` should be relative");
+    let matching = add_candidates(repo, paths)?;
+    let mut regular_paths = Vec::new();
+    for candidate in matching {
+        let candidate_path = Path::new(&candidate);
+        if stage_lfs_aware(repo, candidate_path)? {
+            continue;
         }
-        let requested_is_root = requested_path == Path::new(".");
-        let requested_is_directory = workdir.join(requested_path).is_dir();
-        let matching: Vec<String> = changes
-            .iter()
-            .filter(|candidate| {
-                let candidate_path = Path::new(candidate);
-                requested_is_root
-                    || candidate_path == requested_path
-                    || (requested_is_directory && candidate_path.starts_with(requested_path))
-            })
-            .cloned()
-            .collect();
-
-        if matching.is_empty() {
-            bail!("path `{requested}` has no changes to stage");
-        }
-
-        for candidate in matching {
+        regular_paths.push(candidate);
+    }
+    if !regular_paths.is_empty() {
+        let mut index = repo.index()?;
+        for candidate in regular_paths {
             let candidate_path = Path::new(&candidate);
-            if stage_lfs_aware(&repo, candidate_path)? {
-                continue;
-            }
-            let mut index = repo.index()?;
             if workdir.join(candidate_path).exists() {
                 index
                     .add_path(candidate_path)
@@ -855,8 +833,8 @@ fn add_in(repo: &Repository, paths: &[String]) -> Result<()> {
                     .remove_path(candidate_path)
                     .with_context(|| format!("staging deletion of {candidate}"))?;
             }
-            index.write()?;
         }
+        index.write()?;
     }
     Ok(())
 }

@@ -3,7 +3,10 @@ use crate::config::Config;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde_json::Value;
+#[cfg(target_os = "macos")]
 use std::io::{IsTerminal, Write};
+#[cfg(not(target_os = "macos"))]
+use std::io::Write;
 
 const REPO_OWNER: &str = "Eclipser9-20";
 const REPO_NAME: &str = "ghx";
@@ -47,9 +50,10 @@ fn find_release(client: &Client, channel: &str) -> Result<Value> {
             releases
                 .into_iter()
                 .find(|r| {
-                    r["tag_name"]
-                        .as_str()
-                        .is_some_and(|t| t.contains("-beta."))
+                    !r["draft"].as_bool().unwrap_or(false)
+                        && r["tag_name"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("-beta."))
                 })
                 .context("no beta release found")
         }

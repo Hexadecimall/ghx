@@ -17,7 +17,7 @@ pub enum AiCommand {
 
 pub fn run(cmd: AiCommand) -> Result<()> {
     match cmd {
-        AiCommand::Commit => gitcmd::commit(None, true),
+        AiCommand::Commit => gitcmd::commit(None, true, false, false),
         AiCommand::Review { staged } => {
             let diff = git::diff(staged)?;
             println!("{}", crate::ai::review_diff(&diff)?);
