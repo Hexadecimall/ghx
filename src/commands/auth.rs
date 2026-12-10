@@ -23,6 +23,13 @@ pub enum AuthCommand {
     Logout,
     /// Print the resolved auth token (for scripting — piping into other tools' Authorization headers, etc.)
     Token,
+    /// Configure git to use ghx as its credential helper for GitHub HTTPS remotes
+    SetupGit,
+    /// Git credential helper protocol endpoint (invoked by git)
+    #[command(hide = true)]
+    GitCredential {
+        operation: String,
+    },
 }
 
 pub fn run(cmd: AuthCommand) -> Result<()> {
@@ -37,7 +44,74 @@ pub fn run(cmd: AuthCommand) -> Result<()> {
         AuthCommand::Status => status(),
         AuthCommand::Logout => logout(),
         AuthCommand::Token => token(),
+        AuthCommand::SetupGit => setup_git(),
+        AuthCommand::GitCredential { operation } => git_credential(&operation),
     }
+}
+
+fn setup_git() -> Result<()> {
+    let executable = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_string))
+        .unwrap_or_else(|| "ghx".to_string())
+        .replace('\\', "/");
+    let escaped = if executable.contains(' ') {
+        format!("\"{executable}\"")
+    } else {
+        executable
+    };
+    let helper = format!("!{escaped} auth git-credential");
+    let config_path = crate::git::global_git_config_path()?;
+    let mut config = git2::Config::open(&config_path)
+        .with_context(|| format!("opening global git config {}", config_path.display()))?;
+    for host in ["https://github.com", "https://gist.github.com"] {
+        let key = format!("credential.{host}.helper");
+        config
+            .set_str(&key, &helper)
+            .with_context(|| format!("setting {key}"))?;
+    }
+    println!(
+        "{} Configured git credential helper in {}",
+        "✓".green().bold(),
+        config_path.display()
+    );
+    Ok(())
+}
+
+fn git_credential(operation: &str) -> Result<()> {
+    if operation != "get" {
+        return Ok(());
+    }
+    let mut protocol = String::new();
+    let mut host = String::new();
+    let stdin = io::stdin();
+    for line in stdin.lines() {
+        let line = match line {
+            Ok(text) => text,
+            Err(_) => break,
+        };
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key {
+                "protocol" => protocol = value.to_string(),
+                "host" => host = value.to_string(),
+                _ => {}
+            }
+        }
+    }
+    let host_lower = host.to_lowercase();
+    if protocol != "https" || (host_lower != "github.com" && host_lower != "gist.github.com") {
+        return Ok(());
+    }
+    if let Ok(Some(resolved)) = Config::resolve_token() {
+        println!("protocol=https");
+        println!("host={host_lower}");
+        println!("username=x-access-token");
+        println!("password={resolved}");
+    }
+    Ok(())
 }
 
 fn token() -> Result<()> {

@@ -59,6 +59,35 @@ fn github_error_message(text: &str) -> String {
     }
 }
 
+pub fn percent_encode_query_value(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let link_header = headers.get("link")?.to_str().ok()?;
+    for entry in link_header.split(',') {
+        let mut parts = entry.split(';');
+        let raw_url = parts.next()?.trim();
+        let is_next = parts.any(|param| param.trim() == "rel=\"next\"");
+        if is_next {
+            let trimmed = raw_url.strip_prefix('<')?.strip_suffix('>')?;
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::blocking::Client,
@@ -181,6 +210,46 @@ impl Client {
         let headers = resp.headers().clone();
         let value = Self::handle(resp)?;
         Ok((value, headers))
+    }
+
+    /// Follow GitHub `Link: <...>; rel="next"` pagination headers until every
+    /// page of a JSON array endpoint has been fetched.
+    pub fn get_all_pages<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+        let mut collected = Vec::new();
+        let mut current = path.to_string();
+        loop {
+            let (mut page, headers): (Vec<T>, _) = self.get_with_headers(&current)?;
+            collected.append(&mut page);
+            match next_link(&headers) {
+                Some(next_url) => current = next_url,
+                None => break,
+            }
+        }
+        Ok(collected)
+    }
+
+    /// Stream a local file as a binary POST body (for uploads.github.com
+    /// release assets).
+    pub fn post_file<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        content_type: &str,
+        file_path: &std::path::Path,
+    ) -> Result<T> {
+        let file = std::fs::File::open(file_path)
+            .with_context(|| format!("opening {}", file_path.display()))?;
+        let length = file
+            .metadata()
+            .with_context(|| format!("reading metadata for {}", file_path.display()))?
+            .len();
+        let resp = self
+            .request(reqwest::Method::POST, url)
+            .header("Content-Type", content_type)
+            .header("Content-Length", length)
+            .body(file)
+            .send()
+            .with_context(|| format!("uploading {} to {url}", file_path.display()))?;
+        Self::handle(resp)
     }
 
     pub fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
@@ -313,7 +382,8 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{github_error_message, url_for};
+    use super::{github_error_message, next_link, percent_encode_query_value, url_for};
+    use reqwest::header::{HeaderMap, HeaderValue};
 
     #[test]
     fn a_path_reaches_the_api_with_or_without_its_slash() {
@@ -355,6 +425,38 @@ mod tests {
         assert_eq!(
             github_error_message(response),
             "Repository creation failed. (name: name already exists on this account)"
+        );
+    }
+
+    #[test]
+    fn next_link_extracts_rel_next_url() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_static(
+                r#"<https://api.github.com/repos/a/b/issues/1/comments?per_page=100&page=2>; rel="next", <https://api.github.com/repos/a/b/issues/1/comments?per_page=100&page=4>; rel="last""#,
+            ),
+        );
+        assert_eq!(
+            next_link(&headers).as_deref(),
+            Some("https://api.github.com/repos/a/b/issues/1/comments?per_page=100&page=2")
+        );
+
+        let mut last_headers = HeaderMap::new();
+        last_headers.insert(
+            "link",
+            HeaderValue::from_static(
+                r#"<https://api.github.com/repos/a/b/issues/1/comments?per_page=100&page=1>; rel="prev""#,
+            ),
+        );
+        assert!(next_link(&last_headers).is_none());
+    }
+
+    #[test]
+    fn percent_encode_preserves_unreserved_and_encodes_spaces() {
+        assert_eq!(
+            percent_encode_query_value("app-1.0_macos+arm64 (1).dmg"),
+            "app-1.0_macos%2Barm64%20%281%29.dmg"
         );
     }
 }

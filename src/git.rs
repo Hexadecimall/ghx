@@ -16,23 +16,27 @@ use std::path::Path;
 /// the **authenticated user's own** GitHub name and no-reply address
 /// (`<login>@users.noreply.github.com`), so a real email address is never written
 /// into commit history. Off by default.
-fn ghx_signature(repo: &Repository) -> Result<git2::Signature<'static>> {
-    let base = repo
-        .signature()
-        .context("could not determine author identity — set user.name/user.email")?;
+pub fn ghx_signature(repo: &Repository) -> Result<git2::Signature<'static>> {
     let env_on = std::env::var("GHX_PRIVATE_EMAIL")
-        .map(|v| !v.is_empty() && v != "0" && v.to_lowercase() != "false")
+        .map(|val| !val.is_empty() && val != "0" && val.to_lowercase() != "false")
         .unwrap_or(false);
     let cfg = Config::load().ok();
-    let cfg_on = cfg.as_ref().map(|c| c.private_email).unwrap_or(false);
+    let cfg_on = cfg.as_ref().map(|item| item.private_email).unwrap_or(false);
     if env_on || cfg_on {
-        if let Some(login) = cfg.and_then(|c| c.username) {
+        if let Some(login) = cfg
+            .and_then(|item| item.username)
+            .filter(|name| !name.is_empty())
+        {
             let email = format!("{login}@users.noreply.github.com");
             return git2::Signature::now(&login, &email)
                 .context("building private-email signature");
         }
+        bail!(
+            "private_email is enabled, but no ghx username is stored — run `ghx auth login` first"
+        );
     }
-    Ok(base)
+    repo.signature()
+        .context("could not determine author identity — set user.name/user.email (via `ghx config`)")
 }
 
 /// The owner/repo of a GitHub remote, plus the open repository handle.
@@ -334,6 +338,7 @@ pub fn clone_into(url: &str, dir: Option<&Path>) -> Result<(Repository, std::pat
 
     let repository = builder
         .clone(url, &target)
+        .map_err(prettify_push_error)
         .with_context(|| format!("cloning {url} into {}", target.display()))?;
     Ok((repository, target))
 }
@@ -389,13 +394,45 @@ pub struct LogEntry {
     pub id: String,
     pub summary: String,
     pub author: String,
+    pub email: String,
     pub time: String,
 }
 
 pub fn log(limit: usize) -> Result<Vec<LogEntry>> {
+    log_range(None, limit)
+}
+
+pub fn log_range(rev: Option<&str>, limit: usize) -> Result<Vec<LogEntry>> {
     let repo = open_current()?;
     let mut walk = repo.revwalk()?;
-    walk.push_head()?;
+    match rev {
+        None => {
+            walk.push_head()?;
+        }
+        Some(spec) => {
+            if let Some((from_spec, to_spec)) = spec.split_once("..") {
+                let to_target = if to_spec.is_empty() { "HEAD" } else { to_spec };
+                let to_commit = repo
+                    .revparse_single(to_target)
+                    .with_context(|| format!("no such revision: {to_target}"))?
+                    .peel_to_commit()?;
+                walk.push(to_commit.id())?;
+                if !from_spec.is_empty() {
+                    let from_commit = repo
+                        .revparse_single(from_spec)
+                        .with_context(|| format!("no such revision: {from_spec}"))?
+                        .peel_to_commit()?;
+                    walk.hide(from_commit.id())?;
+                }
+            } else {
+                let target_commit = repo
+                    .revparse_single(spec)
+                    .with_context(|| format!("no such revision: {spec}"))?
+                    .peel_to_commit()?;
+                walk.push(target_commit.id())?;
+            }
+        }
+    }
 
     let mut out = Vec::new();
     for oid in walk.take(limit) {
@@ -405,14 +442,22 @@ pub fn log(limit: usize) -> Result<Vec<LogEntry>> {
         let dt = chrono::DateTime::from_timestamp(time.seconds(), 0)
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
+        let author = commit.author();
         out.push(LogEntry {
             id: oid.to_string()[..7].to_string(),
             summary: commit.summary().unwrap_or("").to_string(),
-            author: commit.author().name().unwrap_or("?").to_string(),
+            author: author.name().unwrap_or("?").to_string(),
+            email: author.email().unwrap_or("").to_string(),
             time: dt,
         });
     }
     Ok(out)
+}
+
+fn diff_to_stat_string(diff: &git2::Diff) -> Result<String> {
+    let stats = diff.stats()?;
+    let buf = stats.to_buf(git2::DiffStatsFormat::FULL, 80)?;
+    Ok(buf.as_str().unwrap_or("").to_string())
 }
 
 fn diff_to_patch_string(diff: &git2::Diff) -> Result<String> {
@@ -429,14 +474,64 @@ fn diff_to_patch_string(diff: &git2::Diff) -> Result<String> {
 }
 
 pub fn diff(staged: bool) -> Result<String> {
+    diff_filtered(staged, false, &[])
+}
+
+pub fn diff_filtered(staged: bool, stat: bool, paths: &[String]) -> Result<String> {
     let repo = open_current()?;
+    let mut options = git2::DiffOptions::new();
+    for path in paths {
+        options.pathspec(path);
+    }
     let diff = if staged {
-        let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-        repo.diff_tree_to_index(head_tree.as_ref(), None, None)?
+        let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut options))?
     } else {
-        repo.diff_index_to_workdir(None, None)?
+        repo.diff_index_to_workdir(None, Some(&mut options))?
     };
-    diff_to_patch_string(&diff)
+    if stat {
+        diff_to_stat_string(&diff)
+    } else {
+        diff_to_patch_string(&diff)
+    }
+}
+
+pub struct CommitDetail {
+    pub id: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub time: String,
+    pub message: String,
+    pub diff: String,
+}
+
+pub fn show_commit(rev: &str, stat: bool) -> Result<CommitDetail> {
+    let repo = open_current()?;
+    let obj = repo
+        .revparse_single(rev)
+        .with_context(|| format!("no such revision: {rev}"))?;
+    let commit = obj.peel_to_commit()?;
+    let tree = commit.tree()?;
+    let parent_tree = commit.parent(0).ok().and_then(|parent| parent.tree().ok());
+    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    let diff_text = if stat {
+        diff_to_stat_string(&diff)?
+    } else {
+        diff_to_patch_string(&diff)?
+    };
+    let time = commit.time();
+    let formatted_time = chrono::DateTime::from_timestamp(time.seconds(), 0)
+        .map(|stamp| stamp.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default();
+    let author = commit.author();
+    Ok(CommitDetail {
+        id: commit.id().to_string(),
+        author_name: author.name().unwrap_or("?").to_string(),
+        author_email: author.email().unwrap_or("").to_string(),
+        time: formatted_time,
+        message: commit.message().unwrap_or("").to_string(),
+        diff: diff_text,
+    })
 }
 
 /// Diff limited to a single path, staged or unstaged.
@@ -591,6 +686,128 @@ pub fn add(paths: &[String]) -> Result<()> {
     add_in(&repo, paths)
 }
 
+pub fn add_dry_run(paths: &[String]) -> Result<Vec<String>> {
+    let repo = open_current()?;
+    add_candidates(&repo, paths)
+}
+
+fn add_candidates(repo: &Repository, paths: &[String]) -> Result<Vec<String>> {
+    let workdir = repo.workdir().context("repository has no working directory")?;
+    let mut options = StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repo.statuses(Some(&mut options))?;
+    let changes: Vec<String> = statuses
+        .iter()
+        .filter(|entry| {
+            let status = entry.status();
+            status.is_wt_new()
+                || status.is_wt_modified()
+                || status.is_wt_deleted()
+                || status.is_wt_renamed()
+                || status.is_wt_typechange()
+        })
+        .filter_map(|entry| entry.path().map(str::to_string))
+        .collect();
+
+    if paths.is_empty() {
+        return Ok(changes);
+    }
+
+    let mut matched = Vec::new();
+    for requested in paths {
+        let requested_path = Path::new(requested);
+        if requested_path.is_absolute() {
+            bail!("repo path `{requested}` should be relative");
+        }
+        let requested_is_root = requested_path == Path::new(".");
+        let requested_is_directory = workdir.join(requested_path).is_dir();
+        let current_matches: Vec<String> = changes
+            .iter()
+            .filter(|candidate| {
+                let candidate_path = Path::new(candidate);
+                requested_is_root
+                    || candidate_path == requested_path
+                    || (requested_is_directory && candidate_path.starts_with(requested_path))
+            })
+            .cloned()
+            .collect();
+
+        if current_matches.is_empty() {
+            bail!("path `{requested}` has no changes to stage");
+        }
+        for candidate in current_matches {
+            if !matched.contains(&candidate) {
+                matched.push(candidate);
+            }
+        }
+    }
+    Ok(matched)
+}
+
+pub fn restore(paths: &[String], staged: bool) -> Result<()> {
+    if paths.is_empty() {
+        bail!("at least one path is required for restore");
+    }
+    if staged {
+        return unstage(paths);
+    }
+    let repo = open_current()?;
+    let mut builder = git2::build::CheckoutBuilder::new();
+    builder.force();
+    for path in paths {
+        let requested_path = Path::new(path);
+        if requested_path.is_absolute() {
+            bail!("repo path `{path}` should be relative");
+        }
+        builder.path(path);
+    }
+    repo.checkout_index(None, Some(&mut builder))
+        .context("restoring working tree files from the index")?;
+    Ok(())
+}
+
+/// Remove paths from the git index while keeping the files on disk (equivalent
+/// to `git rm --cached`).
+pub fn untrack(paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        bail!("at least one path is required for untrack");
+    }
+    let repo = open_current()?;
+    untrack_in(&repo, paths)
+}
+
+fn untrack_in(repo: &Repository, paths: &[String]) -> Result<()> {
+    let mut index = repo.index()?;
+    let mut removed_any = false;
+    for requested in paths {
+        let requested_path = Path::new(requested);
+        if requested_path.is_absolute() {
+            bail!("repo path `{requested}` should be relative");
+        }
+        let matching: Vec<String> = index
+            .iter()
+            .filter_map(|entry| std::str::from_utf8(&entry.path).ok().map(str::to_string))
+            .filter(|indexed| {
+                let indexed_path = Path::new(indexed);
+                indexed_path == requested_path || indexed_path.starts_with(requested_path)
+            })
+            .collect();
+        if matching.is_empty() {
+            bail!("path `{requested}` is not tracked in the index");
+        }
+        for target in matching {
+            index
+                .remove_path(Path::new(&target))
+                .with_context(|| format!("untracking {target}"))?;
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        index.write()?;
+    }
+    Ok(())
+}
+
 fn add_in(repo: &Repository, paths: &[String]) -> Result<()> {
     let workdir = repo.workdir().context("repository has no working directory")?;
     let mut options = StatusOptions::new();
@@ -645,12 +862,25 @@ fn add_in(repo: &Repository, paths: &[String]) -> Result<()> {
 }
 
 pub fn commit(message: &str) -> Result<String> {
+    commit_opts(Some(message), false, false)
+}
+
+pub fn commit_opts(message: Option<&str>, amend: bool, allow_empty: bool) -> Result<String> {
     let repo = open_current()?;
-    commit_in(&repo, message)
+    if amend {
+        amend_in(&repo, message)
+    } else {
+        let text = message.context("a commit message is required (-m) or use --generate")?;
+        commit_in_opts(&repo, text, allow_empty)
+    }
 }
 
 fn commit_in(repo: &Repository, message: &str) -> Result<String> {
-    let sig = ghx_signature(&repo)?;
+    commit_in_opts(repo, message, false)
+}
+
+fn commit_in_opts(repo: &Repository, message: &str, allow_empty: bool) -> Result<String> {
+    let sig = ghx_signature(repo)?;
     let mut index = repo.index()?;
     let tree_id = index.write_tree()?;
     let tree = repo.find_tree(tree_id)?;
@@ -666,15 +896,17 @@ fn commit_in(repo: &Repository, message: &str) -> Result<String> {
     let mut parents: Vec<&git2::Commit> = parent.iter().collect();
     parents.extend(merge_parent.iter());
 
-    if merge_parent.is_none()
-        && parent
-            .as_ref()
-            .is_some_and(|parent_commit| parent_commit.tree_id() == tree_id)
-    {
-        bail!("nothing staged to commit");
-    }
-    if parent.is_none() && index.is_empty() {
-        bail!("nothing staged to commit");
+    if !allow_empty {
+        if merge_parent.is_none()
+            && parent
+                .as_ref()
+                .is_some_and(|parent_commit| parent_commit.tree_id() == tree_id)
+        {
+            bail!("nothing staged to commit");
+        }
+        if parent.is_none() && index.is_empty() {
+            bail!("nothing staged to commit");
+        }
     }
 
     let oid = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
@@ -682,6 +914,45 @@ fn commit_in(repo: &Repository, message: &str) -> Result<String> {
         repo.cleanup_state()?;
     }
     Ok(oid.to_string()[..7].to_string())
+}
+
+fn amend_in(repo: &Repository, message: Option<&str>) -> Result<String> {
+    let head_commit = repo
+        .head()
+        .context("cannot amend — HEAD has no commits yet")?
+        .peel_to_commit()?;
+    let sig = ghx_signature(repo)?;
+    let mut index = repo.index()?;
+    let tree_id = index.write_tree()?;
+    let tree = repo.find_tree(tree_id)?;
+    let chosen_message = message.unwrap_or_else(|| head_commit.message().unwrap_or(""));
+    let oid = head_commit.amend(
+        Some("HEAD"),
+        Some(&sig),
+        Some(&sig),
+        None,
+        Some(chosen_message),
+        Some(&tree),
+    )?;
+    Ok(oid.to_string()[..7].to_string())
+}
+
+/// If HEAD points to an unborn branch (freshly initialized repo with no
+/// commits yet), return that branch name.
+pub fn unborn_branch() -> Result<Option<String>> {
+    let repo = open_current()?;
+    if repo.head().is_ok() {
+        return Ok(None);
+    }
+    let head_ref = match repo.find_reference("HEAD") {
+        Ok(reference) => reference,
+        Err(_) => return Ok(None),
+    };
+    let name = head_ref
+        .symbolic_target()
+        .and_then(|target| target.strip_prefix("refs/heads/"))
+        .map(str::to_string);
+    Ok(name)
 }
 
 pub fn branch_list() -> Result<Vec<(String, bool)>> {
@@ -768,6 +1039,7 @@ pub fn fetch(remote_name: &str) -> Result<()> {
     fo.remote_callbacks(remote_callbacks());
     remote
         .fetch(&[] as &[&str], Some(&mut fo), None)
+        .map_err(prettify_push_error)
         .with_context(|| format!("fetching from {remote_name}"))?;
     Ok(())
 }
@@ -784,28 +1056,33 @@ pub fn fetch_pruned(remote_name: &str) -> Result<()> {
     fo.prune(git2::FetchPrune::On);
     remote
         .fetch(&[] as &[&str], Some(&mut fo), None)
+        .map_err(prettify_push_error)
         .with_context(|| format!("fetching from {remote_name}"))?;
     Ok(())
 }
 
-/// Fetch then fast-forward the current branch. Non-fast-forward states
-/// (diverged history) are reported rather than silently merged, since a
-/// real merge/rebase is a deliberate future feature, not a quiet default.
 pub fn pull(remote_name: &str) -> Result<()> {
+    pull_opts(remote_name, false, false)?;
+    Ok(())
+}
+
+/// Fetch then integrate the remote branch into the current branch via
+/// fast-forward, or `--rebase` / `--merge` when histories have diverged.
+pub fn pull_opts(remote_name: &str, rebase_mode: bool, merge_mode: bool) -> Result<String> {
     fetch(remote_name)?;
     let repo = open_current()?;
     let branch = current_branch()?;
     let remote_ref = format!("refs/remotes/{remote_name}/{branch}");
     let remote_commit = repo
         .find_reference(&remote_ref)
-        .with_context(|| format!("no remote-tracking ref {remote_ref} (try `ghx git fetch` first, or check the branch exists on the remote)"))?
+        .with_context(|| format!("no remote-tracking ref {remote_ref} (try `ghx fetch` first, or check the branch exists on the remote)"))?
         .peel_to_commit()?;
 
     let head_ref = repo.head()?;
     let head_commit = head_ref.peel_to_commit()?;
 
     if head_commit.id() == remote_commit.id() {
-        return Ok(()); // already up to date
+        return Ok("already up to date".to_string());
     }
 
     let (analysis, _) = repo.merge_analysis(&[&repo.reference_to_annotated_commit(
@@ -817,13 +1094,28 @@ pub fn pull(remote_name: &str) -> Result<()> {
         reference.set_target(remote_commit.id(), "ghx pull: fast-forward")?;
         repo.set_head(&format!("refs/heads/{branch}"))?;
         repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
-        Ok(())
+        Ok(format!(
+            "fast-forwarded {branch} to {}",
+            &remote_commit.id().to_string()[..7]
+        ))
     } else if analysis.is_up_to_date() {
-        Ok(())
+        Ok("already up to date".to_string())
+    } else if rebase_mode {
+        drop(head_ref);
+        drop(head_commit);
+        drop(remote_commit);
+        drop(repo);
+        rebase(&format!("{remote_name}/{branch}"))
+    } else if merge_mode {
+        drop(head_ref);
+        drop(head_commit);
+        drop(remote_commit);
+        drop(repo);
+        merge(&format!("{remote_name}/{branch}"))
     } else {
         bail!(
             "cannot fast-forward — local and remote history have diverged. \
-             A merge/rebase command isn't implemented yet; resolve manually."
+             Run `ghx pull --rebase` or `ghx pull --merge`."
         )
     }
 }
@@ -848,47 +1140,139 @@ fn remote_branch_oid(repo: &Repository, remote_name: &str, branch: &str) -> Resu
     Ok(oid)
 }
 
-/// Push with optional `--force` (`+` refspec, unconditional overwrite) and
-/// `--force-with-lease` (aborts if the remote's current tip doesn't match
-/// what our local remote-tracking ref last recorded — a cheap approximation
-/// of git's lease check using libgit2's remote ref listing instead of a
-/// separately tracked "expected" OID).
 pub fn push_opts(
     remote_name: &str,
     branch: Option<&str>,
     force: bool,
     force_with_lease: bool,
 ) -> Result<()> {
+    push_full(remote_name, branch, force, force_with_lease, false, false)
+}
+
+fn qualify_local_ref(repo: &Repository, name: &str) -> String {
+    if name.starts_with("refs/") {
+        return name.to_string();
+    }
+    let branch_ref = format!("refs/heads/{name}");
+    if repo.find_reference(&branch_ref).is_ok() {
+        return branch_ref;
+    }
+    let tag_ref = format!("refs/tags/{name}");
+    if repo.find_reference(&tag_ref).is_ok() {
+        return tag_ref;
+    }
+    branch_ref
+}
+
+fn qualify_remote_ref(name: &str, is_tag: bool) -> String {
+    if name.starts_with("refs/") {
+        return name.to_string();
+    }
+    if is_tag {
+        format!("refs/tags/{name}")
+    } else {
+        format!("refs/heads/{name}")
+    }
+}
+
+pub fn push_full(
+    remote_name: &str,
+    target: Option<&str>,
+    force: bool,
+    force_with_lease: bool,
+    set_upstream: bool,
+    delete: bool,
+) -> Result<()> {
     let repo = open_current()?;
-    let branch = match branch {
-        Some(b) => b.to_string(),
-        None => current_branch()?,
+
+    if delete {
+        let target_name = target.context("a branch or tag name is required with --delete")?;
+        let remote_ref = if target_name.starts_with("refs/") {
+            target_name.to_string()
+        } else if repo
+            .find_reference(&format!("refs/heads/{target_name}"))
+            .is_err()
+            && repo
+                .find_reference(&format!("refs/tags/{target_name}"))
+                .is_ok()
+        {
+            format!("refs/tags/{target_name}")
+        } else {
+            format!("refs/heads/{target_name}")
+        };
+        let refspec = format!(":{remote_ref}");
+        let mut remote = repo
+            .find_remote(remote_name)
+            .with_context(|| format!("no remote named '{remote_name}'"))?;
+        return do_push(&mut remote, &[refspec.as_str()])
+            .with_context(|| format!("deleting {target_name} on {remote_name}"));
+    }
+
+    let (local_ref, remote_ref, tracking_branch) = match target {
+        Some(spec) if spec.contains(':') => {
+            let (src, dst) = spec.split_once(':').unwrap();
+            if src.is_empty() {
+                let dst_ref = qualify_remote_ref(dst, false);
+                let refspec = format!(":{dst_ref}");
+                let mut remote = repo
+                    .find_remote(remote_name)
+                    .with_context(|| format!("no remote named '{remote_name}'"))?;
+                return do_push(&mut remote, &[refspec.as_str()])
+                    .with_context(|| format!("deleting {dst} on {remote_name}"));
+            }
+            let src_ref = qualify_local_ref(&repo, src);
+            let is_tag = src_ref.starts_with("refs/tags/");
+            let dst_ref = qualify_remote_ref(dst, is_tag);
+            let tracking = src_ref
+                .strip_prefix("refs/heads/")
+                .zip(dst_ref.strip_prefix("refs/heads/"))
+                .map(|(local_name, remote_name_branch)| {
+                    (local_name.to_string(), remote_name_branch.to_string())
+                });
+            (src_ref, dst_ref, tracking)
+        }
+        Some(name) => {
+            let src_ref = qualify_local_ref(&repo, name);
+            let is_tag = src_ref.starts_with("refs/tags/");
+            let dst_ref = qualify_remote_ref(name, is_tag);
+            let tracking = src_ref
+                .strip_prefix("refs/heads/")
+                .map(|local_name| (local_name.to_string(), local_name.to_string()));
+            (src_ref, dst_ref, tracking)
+        }
+        None => {
+            let branch = current_branch()?;
+            let full = format!("refs/heads/{branch}");
+            (full.clone(), full, Some((branch.clone(), branch)))
+        }
     };
 
     if force_with_lease {
-        let remote_oid = remote_branch_oid(&repo, remote_name, &branch)?;
-        let tracking_ref = format!("refs/remotes/{remote_name}/{branch}");
-        let known_oid = repo
-            .find_reference(&tracking_ref)
-            .ok()
-            .and_then(|r| r.target());
-        match (remote_oid, known_oid) {
-            (Some(remote_oid), Some(known_oid)) if remote_oid != known_oid => {
-                bail!(
-                    "refusing to force-push: {remote_name}/{branch} on the remote ({}) has \
-                     moved since we last fetched it ({}) — run `ghx fetch {remote_name}` and \
-                     re-check before overwriting",
-                    &remote_oid.to_string()[..7],
-                    &known_oid.to_string()[..7]
-                );
+        if let Some(remote_branch) = remote_ref.strip_prefix("refs/heads/") {
+            let remote_oid = remote_branch_oid(&repo, remote_name, remote_branch)?;
+            let tracking_ref = format!("refs/remotes/{remote_name}/{remote_branch}");
+            let known_oid = repo
+                .find_reference(&tracking_ref)
+                .ok()
+                .and_then(|reference| reference.target());
+            match (remote_oid, known_oid) {
+                (Some(remote_oid), Some(known_oid)) if remote_oid != known_oid => {
+                    bail!(
+                        "refusing to force-push: {remote_name}/{remote_branch} on the remote ({}) has \
+                         moved since the last fetch ({}) — run `ghx fetch {remote_name}` and \
+                         re-check before overwriting",
+                        &remote_oid.to_string()[..7],
+                        &known_oid.to_string()[..7]
+                    );
+                }
+                (Some(_), None) => {
+                    bail!(
+                        "refusing to force-push: {remote_name}/{remote_branch} exists on the remote \
+                         with no local tracking record — run `ghx fetch {remote_name}` first"
+                    );
+                }
+                _ => {}
             }
-            (Some(_), None) => {
-                bail!(
-                    "refusing to force-push: {remote_name}/{branch} exists on the remote but we \
-                     have no local record of it — run `ghx fetch {remote_name}` first"
-                );
-            }
-            _ => {}
         }
     }
 
@@ -896,12 +1280,36 @@ pub fn push_opts(
         .find_remote(remote_name)
         .with_context(|| format!("no remote named '{remote_name}'"))?;
     let refspec = if force || force_with_lease {
-        format!("+refs/heads/{branch}:refs/heads/{branch}")
+        format!("+{local_ref}:{remote_ref}")
     } else {
-        format!("refs/heads/{branch}:refs/heads/{branch}")
+        format!("{local_ref}:{remote_ref}")
     };
     do_push(&mut remote, &[refspec.as_str()])
-        .with_context(|| format!("pushing {branch} to {remote_name}"))
+        .with_context(|| format!("pushing {local_ref} to {remote_name}"))?;
+
+    if set_upstream {
+        if let Some((local_branch, remote_branch)) = tracking_branch {
+            if let Ok(local_commit) = repo
+                .find_reference(&format!("refs/heads/{local_branch}"))
+                .and_then(|reference| reference.peel_to_commit())
+            {
+                let _ = repo.reference(
+                    &format!("refs/remotes/{remote_name}/{remote_branch}"),
+                    local_commit.id(),
+                    true,
+                    "ghx push --set-upstream",
+                );
+            }
+            let mut config = repo.config()?;
+            config.set_str(&format!("branch.{local_branch}.remote"), remote_name)?;
+            config.set_str(
+                &format!("branch.{local_branch}.merge"),
+                &format!("refs/heads/{remote_branch}"),
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 pub fn push_tag(remote_name: &str, tag: &str) -> Result<()> {
@@ -1173,9 +1581,7 @@ pub fn merge(branch: &str) -> Result<String> {
 pub fn rebase(onto: &str) -> Result<String> {
     let repo = open_current()?;
     let branch_name = current_branch()?;
-    let sig = repo
-        .signature()
-        .context("could not determine author identity — set user.name/user.email")?;
+    let sig = ghx_signature(&repo)?;
 
     let onto_obj = repo
         .revparse_single(onto)
@@ -1230,9 +1636,7 @@ pub fn cherry_pick(commit_ref: &str) -> Result<String> {
 
     let tree_id = index.write_tree()?;
     let tree = repo.find_tree(tree_id)?;
-    let sig = repo
-        .signature()
-        .context("could not determine author identity — set user.name/user.email")?;
+    let sig = ghx_signature(&repo)?;
     let head_commit = repo.head()?.peel_to_commit()?;
     let message = source.message().unwrap_or("").to_string();
     let oid = repo.commit(
@@ -1345,6 +1749,65 @@ pub fn worktree_remove(name: &str) -> Result<()> {
             .valid(true),
     ))
     .with_context(|| format!("removing worktree '{name}'"))
+}
+
+// ---------------------------------------------------------------------
+// git config
+// ---------------------------------------------------------------------
+
+pub fn global_git_config_path() -> Result<std::path::PathBuf> {
+    if let Ok(path) = git2::Config::find_global() {
+        return Ok(path);
+    }
+    Ok(dirs::home_dir()
+        .context("could not determine home directory")?
+        .join(".gitconfig"))
+}
+
+pub fn config_get(key: &str, global: bool) -> Result<Option<String>> {
+    let mut config = if global {
+        let path = global_git_config_path()?;
+        git2::Config::open(&path)
+            .with_context(|| format!("opening global git config {}", path.display()))?
+    } else {
+        open_current()?.config()?
+    };
+    let snapshot = config.snapshot()?;
+    match snapshot.get_string(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading git config key `{key}`")),
+    }
+}
+
+pub fn config_set(key: &str, value: &str, global: bool) -> Result<()> {
+    let mut config = if global {
+        let path = global_git_config_path()?;
+        git2::Config::open(&path)
+            .with_context(|| format!("opening global git config {}", path.display()))?
+    } else {
+        open_current()?
+            .config()?
+            .open_level(git2::ConfigLevel::Local)?
+    };
+    config
+        .set_str(key, value)
+        .with_context(|| format!("setting git config key `{key}`"))
+}
+
+pub fn config_unset(key: &str, global: bool) -> Result<()> {
+    let mut config = if global {
+        let path = global_git_config_path()?;
+        git2::Config::open(&path)
+            .with_context(|| format!("opening global git config {}", path.display()))?
+    } else {
+        open_current()?
+            .config()?
+            .open_level(git2::ConfigLevel::Local)?
+    };
+    config
+        .remove(key)
+        .with_context(|| format!("unsetting git config key `{key}`"))
 }
 
 #[cfg(test)]

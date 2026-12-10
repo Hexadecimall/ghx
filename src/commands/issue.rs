@@ -20,6 +20,9 @@ pub enum IssueCommand {
         number: u64,
         #[arg(short = 'R', long)]
         repo: Option<String>,
+        /// Show all comments on the issue
+        #[arg(short = 'c', long)]
+        comments: bool,
     },
     /// Create an issue
     Create {
@@ -44,6 +47,12 @@ pub enum IssueCommand {
         #[arg(short = 'R', long)]
         repo: Option<String>,
     },
+    /// Reopen a closed issue
+    Reopen {
+        number: u64,
+        #[arg(short = 'R', long)]
+        repo: Option<String>,
+    },
 }
 
 fn resolve(repo: Option<String>) -> Result<(String, String)> {
@@ -59,10 +68,15 @@ fn resolve(repo: Option<String>) -> Result<(String, String)> {
 pub fn run(client: &Client, cmd: IssueCommand) -> Result<()> {
     match cmd {
         IssueCommand::List { repo, state, limit } => list(client, repo, &state, limit),
-        IssueCommand::View { number, repo } => view(client, repo, number),
+        IssueCommand::View {
+            number,
+            repo,
+            comments,
+        } => view(client, repo, number, comments),
         IssueCommand::Create { repo, title, body } => create(client, repo, title, body),
         IssueCommand::Comment { number, repo, body } => comment(client, repo, number, body),
         IssueCommand::Close { number, repo } => close(client, repo, number),
+        IssueCommand::Reopen { number, repo } => reopen(client, repo, number),
     }
 }
 
@@ -91,7 +105,7 @@ fn list(client: &Client, repo: Option<String>, state: &str, limit: u32) -> Resul
     Ok(())
 }
 
-fn view(client: &Client, repo: Option<String>, number: u64) -> Result<()> {
+fn view(client: &Client, repo: Option<String>, number: u64, show_comments: bool) -> Result<()> {
     let (owner, name) = resolve(repo)?;
     let issue: Value = client.get(&format!("/repos/{owner}/{name}/issues/{number}"))?;
     let title = issue["title"].as_str().unwrap_or("?");
@@ -99,6 +113,7 @@ fn view(client: &Client, repo: Option<String>, number: u64) -> Result<()> {
     let author = issue["user"]["login"].as_str().unwrap_or("?");
     let body = issue["body"].as_str().unwrap_or("");
     let url = issue["html_url"].as_str().unwrap_or("");
+    let comment_count = issue["comments"].as_u64().unwrap_or(0);
 
     println!("{} {}", format!("#{number}").green().bold(), title.bold());
     println!("{}  opened by {}", state.to_uppercase().yellow(), author);
@@ -107,6 +122,35 @@ fn view(client: &Client, repo: Option<String>, number: u64) -> Result<()> {
         println!("{body}");
         println!();
     }
+
+    if show_comments {
+        let comments: Vec<Value> = client.get_all_pages(&format!(
+            "/repos/{owner}/{name}/issues/{number}/comments?per_page=100"
+        ))?;
+        if comments.is_empty() {
+            println!("{}", "no comments".dimmed());
+        } else {
+            println!("{}", format!("Comments ({}):", comments.len()).bold());
+            println!();
+            for entry in &comments {
+                let comment_author = entry["user"]["login"].as_str().unwrap_or("?");
+                let created_at = entry["created_at"].as_str().unwrap_or("");
+                let comment_body = entry["body"].as_str().unwrap_or("");
+                println!("{}  {}", comment_author.cyan().bold(), created_at.dimmed());
+                if !comment_body.is_empty() {
+                    println!("{comment_body}");
+                }
+                println!();
+            }
+        }
+    } else if comment_count > 0 {
+        let noun = if comment_count == 1 { "comment" } else { "comments" };
+        println!(
+            "{}",
+            format!("{comment_count} {noun} — pass --comments (-c) to view the thread").dimmed()
+        );
+    }
+
     println!("{}", url.underline());
     Ok(())
 }
@@ -142,5 +186,13 @@ fn close(client: &Client, repo: Option<String>, number: u64) -> Result<()> {
     let payload = json!({ "state": "closed" });
     let _: Value = client.patch(&format!("/repos/{owner}/{name}/issues/{number}"), &payload)?;
     println!("{} Closed issue #{number}", "✓".green().bold());
+    Ok(())
+}
+
+fn reopen(client: &Client, repo: Option<String>, number: u64) -> Result<()> {
+    let (owner, name) = resolve(repo)?;
+    let payload = json!({ "state": "open" });
+    let _: Value = client.patch(&format!("/repos/{owner}/{name}/issues/{number}"), &payload)?;
+    println!("{} Reopened issue #{number}", "✓".green().bold());
     Ok(())
 }

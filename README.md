@@ -35,10 +35,11 @@ for detailed flags on a specific command.
 
 | Command | Description |
 |---|---|
-| `ghx auth` | Log in / out, check auth status |
-| `ghx repo` | View, create, fork, delete repos; visibility, collaborators, branch protection |
-| `ghx pr` | List, view, create, review, merge pull requests |
-| `ghx issue` | List, view, create, close issues |
+| `ghx auth` | Log in / out, check auth status, `setup-git` credential helper |
+| `ghx repo` | View, create, fork, rename, default-branch, delete repos; visibility, collaborators, branch protection |
+| `ghx pr` | List, view (`--comments`/`--diff`), create (`--fill`), comment, checks, merge, close, reopen, ready |
+| `ghx issue` | List, view (`--comments`), create, comment, close, reopen issues |
+| `ghx release` | List, view, create, upload/download binary assets, and delete GitHub releases |
 | `ghx run` | List, view, watch logs, rerun, or cancel Actions workflow runs |
 | `ghx org` | List orgs, view members and teams |
 | `ghx webhook` | List, create, delete repository webhooks |
@@ -49,8 +50,9 @@ for detailed flags on a specific command.
 
 | Command | Description |
 |---|---|
-| `ghx status` / `ghx log` / `ghx diff` | Inspect the working tree and history |
-| `ghx add` / `ghx commit` | Stage and record changes (`commit --generate` writes the message from the diff via an AI backend) |
+| `ghx status` / `ghx log` / `ghx show` / `ghx diff` | Inspect the working tree, commits, and diffs (`--stat`, path filters, ranges) |
+| `ghx add` / `ghx restore` / `ghx untrack` / `ghx commit` | Stage (`--dry-run`), restore/untrack, and commit (`--amend`, `--allow-empty`, `--generate`) |
+| `ghx config` | Read, set, or unset local or `--global` git configuration |
 | `ghx branch` / `ghx checkout` | List/create/delete branches, switch branches |
 | `ghx clone` / `ghx fetch` / `ghx pull` / `ghx push` | Standard remote sync operations |
 | `ghx merge` | Merge a branch into the current one, including fast-forwards |

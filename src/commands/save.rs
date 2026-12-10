@@ -76,7 +76,7 @@ pub fn save(name: Option<String>, list: bool) -> Result<()> {
 
     let name = name.context("a slot name is required (or pass --list)")?;
     let branch = git::current_branch()?;
-    let signature = repo.signature()?;
+    let signature = git::ghx_signature(&repo)?;
     let oid = repo
         .stash_save(
             &signature,

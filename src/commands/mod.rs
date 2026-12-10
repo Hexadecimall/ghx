@@ -15,6 +15,7 @@ pub mod prune;
 pub mod save;
 pub mod tree;
 pub mod pr;
+pub mod release;
 pub mod repo;
 pub mod run;
 pub mod webhook;

@@ -1,6 +1,6 @@
 use crate::git;
 use crate::highlight::Highlighter;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use colored::Colorize;
 
 #[derive(clap::Subcommand)]
@@ -133,22 +133,67 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
-pub fn log(limit: usize) -> Result<()> {
-    for entry in git::log(limit)? {
-        println!(
-            "{} {}  {}  {}",
-            entry.id.yellow(),
-            entry.summary,
-            entry.author.cyan(),
-            entry.time.dimmed()
-        );
+pub fn log(rev: Option<&str>, limit: usize, show_email: bool) -> Result<()> {
+    for entry in git::log_range(rev, limit)? {
+        if show_email && !entry.email.is_empty() {
+            println!(
+                "{} {}  {} <{}>  {}",
+                entry.id.yellow(),
+                entry.summary,
+                entry.author.cyan(),
+                entry.email.dimmed(),
+                entry.time.dimmed()
+            );
+        } else {
+            println!(
+                "{} {}  {}  {}",
+                entry.id.yellow(),
+                entry.summary,
+                entry.author.cyan(),
+                entry.time.dimmed()
+            );
+        }
     }
     Ok(())
 }
 
-pub fn diff(staged: bool) -> Result<()> {
-    let text = git::diff(staged)?;
-    Highlighter::new().print_diff(&text);
+pub fn diff(staged: bool, stat: bool, paths: Vec<String>) -> Result<()> {
+    let text = git::diff_filtered(staged, stat, &paths)?;
+    if stat {
+        if text.trim().is_empty() {
+            println!("{}", "no changes".dimmed());
+        } else {
+            print!("{text}");
+        }
+    } else {
+        Highlighter::new().print_diff(&text);
+    }
+    Ok(())
+}
+
+pub fn show(rev: &str, stat: bool) -> Result<()> {
+    let detail = git::show_commit(rev, stat)?;
+    println!("{} {}", "commit".yellow(), detail.id.yellow().bold());
+    if detail.author_email.is_empty() {
+        println!("Author: {}", detail.author_name.cyan());
+    } else {
+        println!(
+            "Author: {} <{}>",
+            detail.author_name.cyan(),
+            detail.author_email.dimmed()
+        );
+    }
+    println!("Date:   {}", detail.time.dimmed());
+    println!();
+    for line in detail.message.lines() {
+        println!("    {line}");
+    }
+    println!();
+    if stat {
+        print!("{}", detail.diff);
+    } else {
+        Highlighter::new().print_diff(&detail.diff);
+    }
     Ok(())
 }
 
@@ -163,7 +208,14 @@ pub fn branch(create: Option<String>, delete: Option<String>) -> Result<()> {
         println!("{} Deleted branch {}", "✓".green().bold(), name.cyan());
         return Ok(());
     }
-    for (name, is_current) in git::branch_list()? {
+    let branches = git::branch_list()?;
+    if branches.is_empty() {
+        if let Some(unborn) = git::unborn_branch()? {
+            println!("* {} {}", unborn.green().bold(), "(no commits yet)".dimmed());
+        }
+        return Ok(());
+    }
+    for (name, is_current) in branches {
         if is_current {
             println!("* {}", name.green().bold());
         } else {
@@ -179,7 +231,18 @@ pub fn checkout(refname: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn add(paths: Vec<String>) -> Result<()> {
+pub fn add(paths: Vec<String>, dry_run: bool) -> Result<()> {
+    if dry_run {
+        let candidates = git::add_dry_run(&paths)?;
+        if candidates.is_empty() {
+            println!("{}", "nothing to stage".dimmed());
+        } else {
+            for candidate in candidates {
+                println!("would stage  {candidate}");
+            }
+        }
+        return Ok(());
+    }
     if paths.is_empty() {
         git::add_all()?;
     } else {
@@ -189,16 +252,51 @@ pub fn add(paths: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn commit(message: Option<String>, generate: bool) -> Result<()> {
-    let message = if generate {
-        let diff = crate::git::diff(true)?;
-        crate::ai::generate_commit_message(&diff)?
+pub fn restore(paths: Vec<String>, staged: bool) -> Result<()> {
+    git::restore(&paths, staged)?;
+    if staged {
+        println!("{} Unstaged {} path(s)", "✓".green().bold(), paths.len());
     } else {
-        message.context("a commit message is required (-m) or use --generate")?
+        println!("{} Restored {} path(s)", "✓".green().bold(), paths.len());
+    }
+    Ok(())
+}
+
+pub fn untrack(paths: Vec<String>) -> Result<()> {
+    git::untrack(&paths)?;
+    println!(
+        "{} Removed {} path(s) from the index (kept on disk)",
+        "✓".green().bold(),
+        paths.len()
+    );
+    Ok(())
+}
+
+pub fn commit(
+    message: Option<String>,
+    generate: bool,
+    amend: bool,
+    allow_empty: bool,
+) -> Result<()> {
+    let resolved_message = if generate {
+        let diff = crate::git::diff(true)?;
+        Some(crate::ai::generate_commit_message(&diff)?)
+    } else {
+        message
     };
-    let id = git::commit(&message)?;
-    let summary = message.lines().next().unwrap_or("");
-    println!("{} Committed {} - {}", "✓".green().bold(), id.yellow(), summary);
+    if !amend && resolved_message.is_none() {
+        anyhow::bail!("a commit message is required (-m) or use --generate");
+    }
+    let id = git::commit_opts(resolved_message.as_deref(), amend, allow_empty)?;
+    let verb = if amend { "Amended" } else { "Committed" };
+    if let Some(summary) = resolved_message
+        .as_deref()
+        .and_then(|text| text.lines().next())
+    {
+        println!("{} {verb} {} - {}", "✓".green().bold(), id.yellow(), summary);
+    } else {
+        println!("{} {verb} {}", "✓".green().bold(), id.yellow());
+    }
     Ok(())
 }
 
@@ -208,9 +306,9 @@ pub fn fetch(remote: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn pull(remote: &str) -> Result<()> {
-    git::pull(remote)?;
-    println!("{} Pulled {}", "✓".green().bold(), remote);
+pub fn pull(remote: &str, rebase_mode: bool, merge_mode: bool) -> Result<()> {
+    let summary = git::pull_opts(remote, rebase_mode, merge_mode)?;
+    println!("{} Pulled {} ({summary})", "✓".green().bold(), remote);
     Ok(())
 }
 
@@ -219,12 +317,39 @@ pub fn push(
     branch: Option<&str>,
     force: bool,
     force_with_lease: bool,
+    set_upstream: bool,
+    delete: bool,
 ) -> Result<()> {
-    git::push_opts(remote, branch, force, force_with_lease)?;
-    if force || force_with_lease {
+    git::push_full(remote, branch, force, force_with_lease, set_upstream, delete)?;
+    if delete {
+        println!(
+            "{} Deleted {} on {}",
+            "✓".green().bold(),
+            branch.unwrap_or("ref").cyan(),
+            remote
+        );
+    } else if force || force_with_lease {
         println!("{} Force-pushed to {}", "✓".green().bold(), remote);
     } else {
         println!("{} Pushed to {}", "✓".green().bold(), remote);
+    }
+    Ok(())
+}
+
+pub fn config(key: &str, value: Option<&str>, global: bool, unset: bool) -> Result<()> {
+    if unset {
+        git::config_unset(key, global)?;
+        println!("{} Unset {}", "✓".green().bold(), key.cyan());
+        return Ok(());
+    }
+    if let Some(new_value) = value {
+        git::config_set(key, new_value, global)?;
+        println!("{} Set {} = {}", "✓".green().bold(), key.cyan(), new_value);
+        return Ok(());
+    }
+    match git::config_get(key, global)? {
+        Some(existing) => println!("{existing}"),
+        None => anyhow::bail!("git config key `{key}` is not set"),
     }
     Ok(())
 }

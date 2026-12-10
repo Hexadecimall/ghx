@@ -15,7 +15,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use commands::{
     ai as aicmd, apicmd, auth, browse, filter as filtercmd, git as gitcmd, grep as grepcmd, issue, label,
-    lfs as lfscmd, notifications, oops as oopscmd, org, pr, prune as prunecmd, repo,
+    lfs as lfscmd, notifications, oops as oopscmd, org, pr, prune as prunecmd, release, repo,
     run as runcmd, save as savecmd, tree as treecmd, webhook,
 };
 
@@ -61,6 +61,11 @@ enum Command {
         #[command(subcommand)]
         cmd: issue::IssueCommand,
     },
+    /// Work with GitHub releases and binary assets
+    Release {
+        #[command(subcommand)]
+        cmd: release::ReleaseCommand,
+    },
     /// Work with GitHub Actions workflow runs
     Run {
         #[command(subcommand)]
@@ -96,15 +101,34 @@ enum Command {
     // ---- native git operations (backed by libgit2) ----
     /// Show working tree status
     Status,
-    /// Show commit history
+    /// Show commit history (accepts an optional revision or A..B range)
     Log {
-        #[arg(long, default_value_t = 10)]
+        /// Revision or range such as main or origin/main..HEAD
+        rev: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 10)]
         limit: usize,
+        /// Show author email alongside author name
+        #[arg(long)]
+        email: bool,
+    },
+    /// Inspect a single commit and its diff
+    Show {
+        /// Revision to show (defaults to HEAD)
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// Show a diffstat summary instead of the full patch
+        #[arg(long)]
+        stat: bool,
     },
     /// Show changes (working tree by default, or staged with --staged)
     Diff {
         #[arg(long)]
         staged: bool,
+        /// Show a compact diffstat summary instead of the full patch
+        #[arg(long)]
+        stat: bool,
+        /// Optional path filters
+        paths: Vec<String>,
     },
     /// List, create, or delete branches
     Branch {
@@ -118,7 +142,25 @@ enum Command {
     /// Switch to a branch or revision (no argument opens a fuzzy branch picker)
     Checkout { refname: Option<String> },
     /// Stage files (defaults to all changes)
-    Add { paths: Vec<String> },
+    Add {
+        paths: Vec<String>,
+        /// Preview which paths would be staged without modifying the index
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
+    /// Restore working tree files from the index, or unstage with --staged
+    Restore {
+        /// Unstage paths from the index instead of overwriting the working tree
+        #[arg(long)]
+        staged: bool,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Stop tracking paths in git while keeping the files on disk (like git rm --cached)
+    Untrack {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
     /// Record staged changes
     Commit {
         #[arg(short = 'm', long)]
@@ -126,28 +168,60 @@ enum Command {
         /// Generate the message from the staged diff via an AI backend
         #[arg(long)]
         generate: bool,
+        /// Replace the tip commit with the current index and/or new message
+        #[arg(long)]
+        amend: bool,
+        /// Allow creating a commit with no staged changes
+        #[arg(long)]
+        allow_empty: bool,
     },
     /// Download objects/refs from a remote
     Fetch {
         #[arg(default_value = "origin")]
         remote: String,
     },
-    /// Fetch and fast-forward the current branch
+    /// Fetch and integrate the remote branch (fast-forward by default)
     Pull {
         #[arg(default_value = "origin")]
         remote: String,
+        /// Rebase local commits on top of the fetched branch when diverged
+        #[arg(long, conflicts_with = "merge")]
+        rebase: bool,
+        /// Merge the fetched branch when diverged
+        #[arg(long, conflicts_with = "rebase")]
+        merge: bool,
     },
-    /// Upload the current (or given) branch to a remote
+    /// Upload a branch, tag, or refspec (local:remote) to a remote
     Push {
         #[arg(default_value = "origin")]
         remote: String,
+        /// Branch, tag, or local:remote refspec (defaults to the current branch)
         branch: Option<String>,
-        /// Overwrite the remote branch unconditionally
+        /// Overwrite the remote ref unconditionally
         #[arg(short = 'f', long)]
         force: bool,
-        /// Overwrite the remote branch, but abort if it moved since our last fetch
+        /// Overwrite the remote branch, but abort if it moved since the last fetch
         #[arg(long)]
         force_with_lease: bool,
+        /// Set upstream tracking for the pushed branch
+        #[arg(short = 'u', long)]
+        set_upstream: bool,
+        /// Delete the given branch or tag on the remote
+        #[arg(short = 'd', long)]
+        delete: bool,
+    },
+    /// Read, set, or unset git configuration keys (local or --global)
+    Config {
+        /// Read or modify ~/.gitconfig instead of the current repository
+        #[arg(long)]
+        global: bool,
+        /// Remove the key instead of reading or setting it
+        #[arg(long, conflicts_with = "value")]
+        unset: bool,
+        /// Config key such as user.name or user.email
+        key: String,
+        /// Value to set (omit to read the current value)
+        value: Option<String>,
     },
     /// Clone a repository by URL
     Clone { url: String, dir: Option<String> },
@@ -392,8 +466,13 @@ fn run() -> Result<()> {
     match command {
         Command::Auth { cmd } => return auth::run(cmd),
         Command::Status => return gitcmd::status(),
-        Command::Log { limit } => return gitcmd::log(limit),
-        Command::Diff { staged } => return gitcmd::diff(staged),
+        Command::Log { rev, limit, email } => return gitcmd::log(rev.as_deref(), limit, email),
+        Command::Show { rev, stat } => return gitcmd::show(&rev, stat),
+        Command::Diff {
+            staged,
+            stat,
+            paths,
+        } => return gitcmd::diff(staged, stat, paths),
         Command::Branch { create, delete } => return gitcmd::branch(create, delete),
         Command::Checkout { refname } => {
             return match refname {
@@ -406,16 +485,44 @@ fn run() -> Result<()> {
                 ),
             }
         }
-        Command::Add { paths } => return gitcmd::add(paths),
-        Command::Commit { message, generate } => return gitcmd::commit(message, generate),
+        Command::Add { paths, dry_run } => return gitcmd::add(paths, dry_run),
+        Command::Restore { staged, paths } => return gitcmd::restore(paths, staged),
+        Command::Untrack { paths } => return gitcmd::untrack(paths),
+        Command::Commit {
+            message,
+            generate,
+            amend,
+            allow_empty,
+        } => return gitcmd::commit(message, generate, amend, allow_empty),
         Command::Fetch { remote } => return gitcmd::fetch(&remote),
-        Command::Pull { remote } => return gitcmd::pull(&remote),
+        Command::Pull {
+            remote,
+            rebase,
+            merge,
+        } => return gitcmd::pull(&remote, rebase, merge),
         Command::Push {
             remote,
             branch,
             force,
             force_with_lease,
-        } => return gitcmd::push(&remote, branch.as_deref(), force, force_with_lease),
+            set_upstream,
+            delete,
+        } => {
+            return gitcmd::push(
+                &remote,
+                branch.as_deref(),
+                force,
+                force_with_lease,
+                set_upstream,
+                delete,
+            )
+        }
+        Command::Config {
+            global,
+            unset,
+            key,
+            value,
+        } => return gitcmd::config(&key, value.as_deref(), global, unset),
         Command::Clone { url, dir } => return gitcmd::clone(&url, dir.as_deref()),
         Command::Stash { cmd } => return gitcmd::stash(cmd),
         Command::Tag {
@@ -456,6 +563,7 @@ fn run() -> Result<()> {
         Command::Repo { cmd } => repo::run(&client, cmd),
         Command::Pr { cmd } => pr::run(&client, cmd),
         Command::Issue { cmd } => issue::run(&client, cmd),
+        Command::Release { cmd } => release::run(&client, cmd),
         Command::Run { cmd } => runcmd::run(&client, cmd),
         Command::Raw { spec, git_ref } => repo::raw(&client, &spec, git_ref),
         Command::Org { cmd } => org::run(&client, cmd),

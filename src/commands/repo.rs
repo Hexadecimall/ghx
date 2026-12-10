@@ -84,6 +84,20 @@ pub enum RepoCommand {
         #[arg(value_parser = ["public", "private"])]
         visibility: String,
     },
+    /// Rename a repository
+    Rename {
+        /// owner/repo to rename
+        repo: String,
+        /// New repository name (without owner prefix)
+        new_name: String,
+    },
+    /// Change a repository's default branch
+    DefaultBranch {
+        /// owner/repo to update
+        repo: String,
+        /// Branch name to set as default
+        branch: String,
+    },
     /// List a repository's collaborators
     Collaborators { repo: String },
     /// Add a collaborator to a repository
@@ -187,6 +201,8 @@ pub fn run(client: &Client, cmd: RepoCommand) -> Result<()> {
             repo,
             visibility: vis,
         } => visibility(client, &repo, &vis),
+        RepoCommand::Rename { repo, new_name } => rename(client, &repo, &new_name),
+        RepoCommand::DefaultBranch { repo, branch } => default_branch(client, &repo, &branch),
         RepoCommand::Collaborators { repo } => collaborators(client, &repo),
         RepoCommand::AddCollaborator {
             repo,
@@ -227,7 +243,11 @@ fn view(client: &Client, repo: Option<String>) -> Result<()> {
     let url = data["html_url"].as_str().unwrap_or("");
     let private = data["private"].as_bool().unwrap_or(false);
 
+    let requested_slug = format!("{owner}/{name}");
     println!("{}", full_name.bold());
+    if full_name != "?" && !full_name.eq_ignore_ascii_case(&requested_slug) {
+        println!("{}", format!("redirected from {requested_slug}").dimmed());
+    }
     if !description.is_empty() {
         println!("{description}");
     }
@@ -519,6 +539,37 @@ fn visibility(client: &Client, repo: &str, visibility: &str) -> Result<()> {
     println!(
         "{} Set {repo} to {visibility}",
         "✓".green().bold()
+    );
+    Ok(())
+}
+
+fn rename(client: &Client, repo: &str, new_name: &str) -> Result<()> {
+    client.require_token()?;
+    let (owner, name) = git::parse_slug(repo)?;
+    let body = json!({ "name": new_name });
+    let updated: Value = client.patch(&format!("/repos/{owner}/{name}"), &body)?;
+    let full_name = updated["full_name"].as_str().unwrap_or(new_name);
+    let html_url = updated["html_url"].as_str().unwrap_or("");
+    println!(
+        "{} Renamed {owner}/{name} -> {}",
+        "✓".green().bold(),
+        full_name.bold()
+    );
+    if !html_url.is_empty() {
+        println!("{}", html_url.underline());
+    }
+    Ok(())
+}
+
+fn default_branch(client: &Client, repo: &str, branch: &str) -> Result<()> {
+    client.require_token()?;
+    let (owner, name) = git::parse_slug(repo)?;
+    let body = json!({ "default_branch": branch });
+    let _: Value = client.patch(&format!("/repos/{owner}/{name}"), &body)?;
+    println!(
+        "{} Set default branch of {owner}/{name} to {}",
+        "✓".green().bold(),
+        branch.cyan()
     );
     Ok(())
 }
